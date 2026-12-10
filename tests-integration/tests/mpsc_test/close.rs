@@ -17,9 +17,11 @@
 
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
+use std::thread;
 
 use asyncband::mpsc;
 use asyncband::mpsc::RecvError;
@@ -92,6 +94,35 @@ fn closed_receiver_reports_disconnection_while_senders_remain() {
         Poll::Ready(Err(RecvError::Disconnected))
     );
     assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+#[test]
+fn close_racing_with_permit_send_recovers_each_value_once() {
+    let rounds = if cfg!(miri) { 16 } else { 256 };
+    for round in 0..rounds {
+        let (tx, mut rx) = mpsc::bounded(2);
+        let permit = tx.try_reserve().unwrap();
+        let barrier = Barrier::new(2);
+        let recovered = thread::scope(|scope| {
+            let barrier = &barrier;
+            let sender = scope.spawn(move || {
+                barrier.wait();
+                permit.send(round).err().map(|error| error.into_inner())
+            });
+            barrier.wait();
+            rx.close();
+            let mut recovered = Vec::new();
+            while let Ok(value) = rx.try_recv() {
+                recovered.push(value);
+            }
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+            if let Some(value) = sender.join().unwrap() {
+                recovered.push(value);
+            }
+            recovered
+        });
+        assert_eq!(recovered, vec![round]);
+    }
 }
 
 #[test]
