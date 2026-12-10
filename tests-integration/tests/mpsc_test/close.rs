@@ -17,8 +17,10 @@
 
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::thread;
 
 use asyncband::mpsc;
 use asyncband::mpsc::TrySendError;
@@ -99,4 +101,28 @@ fn close_of_empty_channel_returns_no_values() {
     let recovered = rx.close();
     assert!(recovered.is_empty());
     assert!(tx.is_disconnected());
+}
+
+#[test]
+fn close_racing_with_permit_send_recovers_each_value_once() {
+    let rounds = if cfg!(miri) { 16 } else { 256 };
+    for round in 0..rounds {
+        let (tx, rx) = mpsc::bounded(2);
+        let permit = tx.try_reserve().unwrap();
+        let barrier = Barrier::new(2);
+        let recovered = thread::scope(|scope| {
+            let barrier = &barrier;
+            let sender = scope.spawn(move || {
+                barrier.wait();
+                permit.send(round).err().map(|error| error.into_inner())
+            });
+            barrier.wait();
+            let mut recovered = rx.close();
+            if let Some(value) = sender.join().unwrap() {
+                recovered.push(value);
+            }
+            recovered
+        });
+        assert_eq!(recovered, vec![round]);
+    }
 }
