@@ -227,15 +227,28 @@ impl Tail {
     }
 
     #[inline]
-    fn claim(&self) -> u64 {
+    fn claim(&self) -> Option<u64> {
         // A sender or `Permit` may acquire capacity before an earlier occupant of the same ring
         // slot is consumed while other permits cycle `tail` forward by `capacity`, so claiming a
-        // ticket must be `AcqRel` to carry slot-reuse happens-before edges across `tail`.
-        let raw = self.0.fetch_add(1, Ordering::AcqRel);
-        if (raw & TICKET_MASK) >= TICKET_MASK - 1 {
-            process::abort();
+        // ticket must be `AcqRel` to carry slot-reuse happens-before edges across `tail`. The
+        // compare-exchange also makes claiming atomic with `close`: a closed receiver never
+        // observes a ticket for a value that cannot be published.
+        let mut raw = self.0.load(Ordering::Acquire);
+        loop {
+            if raw & CLOSED_BIT != 0 {
+                return None;
+            }
+            if (raw & TICKET_MASK) >= TICKET_MASK - 1 {
+                process::abort();
+            }
+            match self
+                .0
+                .compare_exchange_weak(raw, raw + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(raw),
+                Err(observed) => raw = observed,
+            }
         }
-        raw
     }
 
     #[inline]
@@ -597,29 +610,7 @@ impl<T> Shared<T> {
     }
 
     pub fn drop_receiver(&self, head: u64) {
-        let (final_tail, recv_waker, mut waiters) = {
-            let mut control = self.endpoint.0.control.lock();
-            control.rx_alive = false;
-            // Seal `acquired` and `tail` under `control` before storing `rx_alive = false` so no
-            // concurrent send on a non-full channel can report `Full` during teardown, and any
-            // caller observing disconnection immediately observes `has_receiver() == false`.
-            self.permits
-                .0
-                .acquired
-                .fetch_or(ACQ_CLOSED_BIT, Ordering::SeqCst);
-            self.permits
-                .0
-                .acquired
-                .fetch_and(!ACQ_WAITERS_BIT, Ordering::SeqCst);
-            self.rx_state.0.fetch_and(!RX_WAITERS_BIT, Ordering::SeqCst);
-            let final_tail = self.tail.0.close() & TICKET_MASK;
-            self.tail.0.clear_rx_waiting();
-            self.endpoint.0.rx_alive.store(false, Ordering::Release);
-            control.recv_slot_ticket = None;
-            let recv_waker = control.recv_waker.take();
-            let waiters = mem::replace(&mut control.send_waiters, WaitList::new());
-            (final_tail, recv_waker, waiters)
-        };
+        let (final_tail, recv_waker, mut waiters) = self.seal_receiver();
 
         // Notify blocked senders before destroying buffered values, whose destructors may panic.
         while let Some(waker) = waiters.take_waiting_waker() {
@@ -634,6 +625,40 @@ impl<T> Shared<T> {
             end: final_tail,
         };
         guard.drain();
+    }
+
+    /// Closes the receiver while retaining queued values for it to drain.
+    pub fn close_receiver(&self) {
+        let (_, recv_waker, mut waiters) = self.seal_receiver();
+        while let Some(waker) = waiters.take_waiting_waker() {
+            waker.wake();
+        }
+        drop(waiters);
+        drop(recv_waker);
+    }
+
+    fn seal_receiver(&self) -> (u64, Option<Waker>, WaitList<SendWaiter>) {
+        let mut control = self.endpoint.0.control.lock();
+        control.rx_alive = false;
+        // Seal `acquired` and `tail` under `control` before storing `rx_alive = false` so no
+        // concurrent send on a non-full channel can report `Full` during teardown, and any
+        // caller observing disconnection immediately observes `has_receiver() == false`.
+        self.permits
+            .0
+            .acquired
+            .fetch_or(ACQ_CLOSED_BIT, Ordering::SeqCst);
+        self.permits
+            .0
+            .acquired
+            .fetch_and(!ACQ_WAITERS_BIT, Ordering::SeqCst);
+        self.rx_state.0.fetch_and(!RX_WAITERS_BIT, Ordering::SeqCst);
+        let final_tail = self.tail.0.close() & TICKET_MASK;
+        self.tail.0.clear_rx_waiting();
+        self.endpoint.0.rx_alive.store(false, Ordering::Release);
+        control.recv_slot_ticket = None;
+        let recv_waker = control.recv_waker.take();
+        let waiters = mem::replace(&mut control.send_waiters, WaitList::new());
+        (final_tail, recv_waker, waiters)
     }
 
     #[inline]
@@ -945,11 +970,10 @@ impl<T> Shared<T> {
     /// returning `true`. Returns `false` without reading `*src` if the receiver has disconnected.
     #[inline]
     pub unsafe fn publish_from_ptr(&self, src: *const T) -> bool {
-        let raw = self.tail.0.claim();
-        if raw & CLOSED_BIT != 0 {
+        let Some(raw) = self.tail.0.claim() else {
             self.on_closed_tail();
             return false;
-        }
+        };
 
         let ticket = raw & TICKET_MASK;
         if size_of::<T>() > 0 {
@@ -974,7 +998,7 @@ impl<T> Shared<T> {
 
     #[cold]
     fn on_closed_tail(&self) {
-        // Synchronize with `drop_receiver` so any caller observing `SendError` immediately
+        // Synchronize with `seal_receiver` so any caller observing `SendError` immediately
         // observes `has_receiver() == false` and disconnected reservations.
         drop(self.endpoint.0.control.lock());
     }
@@ -1166,8 +1190,14 @@ impl<T> Shared<T> {
 
     #[inline]
     fn ensure_non_empty(&self, head: u64) -> Result<(), TryRecvError> {
-        if (self.tail.0.load(Ordering::Acquire) & TICKET_MASK) != head {
+        let tail = self.tail.0.load(Ordering::Acquire);
+        if (tail & TICKET_MASK) != head {
             return Ok(());
+        }
+        // A closed tail is terminal for the receiver even while sender handles remain, so a
+        // receiver-initiated close drains accepted values and then reports disconnection.
+        if tail & CLOSED_BIT != 0 {
+            return Err(TryRecvError::Disconnected);
         }
         if self.has_senders() {
             return Err(TryRecvError::Empty);
@@ -1303,7 +1333,7 @@ mod tests {
         let mut rx = BoundedReceiver::new(shared.clone());
 
         shared.try_acquire_capacity().unwrap();
-        let raw = shared.tail.0.claim();
+        let raw = shared.tail.0.claim().unwrap();
         assert_eq!(raw & TICKET_MASK, 0);
 
         let base = shared.ring.slot_base(0);
@@ -1357,7 +1387,7 @@ mod tests {
         let mut rx = BoundedReceiver::new(shared.clone());
 
         shared.try_acquire_capacity().unwrap();
-        let raw = shared.tail.0.claim();
+        let raw = shared.tail.0.claim().unwrap();
         assert_eq!(raw & TICKET_MASK, 0);
 
         let wake1 = Arc::new(CountWake(AtomicUsize::new(0)));

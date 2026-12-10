@@ -23,6 +23,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### New features
+
+* Add `mpsc::BoundedReceiver::close` to stop accepting sends and reservations while retaining queued values for the receiver to drain, together with `mpsc::BoundedReceiver::is_closed`; pending send and reserve operations fail, and permits acquired before closure return their value from `mpsc::Permit::send`.
+
 ### Performance improvements
 
 * Shrink `mpsc::BoundedSender::{send, reserve}` and `mpsc::BoundedReceiver::recv` futures, make them `Unpin`, and speed up `mpsc::bounded` across single- and multi-producer sends, receives, reservation roundtrips, and backpressure handoffs and cancellations; capacity-1 task handoffs are roughly unchanged, and each channel uses more baseline and per-slot memory.
