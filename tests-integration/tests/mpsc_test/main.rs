@@ -33,6 +33,7 @@ use tests_integration::poll_with;
 // Public channel contracts. The other suites cover backpressure, callbacks, and concurrency.
 mod backpressure;
 mod callbacks;
+mod close;
 mod concurrency;
 mod reservation;
 
