@@ -66,6 +66,7 @@
 //! |                      | [`ManualResetEvent`](event::ManualResetEvent)  | `event`        | Signal current and future waits until explicitly reset.                                                         |
 //! |                      | [`AutoResetEvent`](event::AutoResetEvent)      | `event`        | Retain one signal and release one waiter per consumed signal.                                                   |
 //! |                      | [`Latch`](latch::Latch)                        | `latch`        | Wait until a fixed one-way countdown reaches zero.                                                              |
+//! |                      | [signal]                                       | `signal`       | Signal one irreversible event to any number of cloneable observers.                                             |
 //! |                      | [`Phaser`](phaser::Phaser)                     | `phaser`       | Coordinate repeated phases with a dynamic participant set.                                                      |
 //! |                      | [`WaitGroup`](waitgroup::WaitGroup)            | `waitgroup`    | Dynamically register participants and wait until all have completed.                                            |
 //! |                      | [`Shutdown`](shutdown::Shutdown)               | `shutdown`     | Request shutdown and wait until all completion guards are dropped.                                              |
@@ -176,6 +177,8 @@ pub mod rwlock;
 pub mod semaphore;
 #[cfg(feature = "shutdown")]
 pub mod shutdown;
+#[cfg(feature = "signal")]
+pub mod signal;
 #[cfg(feature = "singleflight")]
 pub mod singleflight;
 #[cfg(feature = "spmc")]
