@@ -29,7 +29,8 @@ use crate::mpsc::bounded::queue::Shared;
 /// The receiving endpoint of a bounded mpsc channel.
 ///
 /// Instances are created by the [`bounded`](crate::mpsc::bounded) function. Dropping the receiver
-/// discards queued values and causes pending `send` and `reserve` operations to fail.
+/// discards queued values and causes pending `send` and `reserve` operations to fail. Use
+/// [`close`](Self::close) to stop senders while retaining queued values for draining.
 pub struct BoundedReceiver<T> {
     shared: Arc<Shared<T>>,
     head: u64,
@@ -52,6 +53,41 @@ impl<T> BoundedReceiver<T> {
         Self { shared, head: 0 }
     }
 
+    /// Closes the receiving side while retaining values that were already accepted.
+    ///
+    /// New sends and reservations fail, and pending `send` and `reserve` operations complete with
+    /// [`SendError`](crate::mpsc::SendError). Values already accepted remain receivable through
+    /// [`try_recv`](Self::try_recv) and [`recv`](Self::recv) in FIFO order; once the queue is empty,
+    /// both report disconnection even while sender handles remain. A
+    /// [`Permit`](crate::mpsc::Permit) acquired before closure returns its value from
+    /// [`Permit::send`](crate::mpsc::Permit::send). Closure does not require permits to be released,
+    /// and calling `close` again has no effect.
+    ///
+    /// Dropping the receiver after closure discards any values that were not received.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::mpsc;
+    /// use asyncband::mpsc::TryRecvError;
+    ///
+    /// let (tx, mut rx) = mpsc::bounded(2);
+    /// tx.try_send("first").unwrap();
+    /// tx.try_send("second").unwrap();
+    ///
+    /// rx.close();
+    /// assert!(rx.is_closed());
+    /// assert!(tx.is_disconnected());
+    /// assert_eq!(rx.try_recv(), Ok("first"));
+    /// assert_eq!(rx.try_recv(), Ok("second"));
+    /// assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+    /// ```
+    pub fn close(&mut self) {
+        if self.shared.has_receiver() {
+            self.shared.close_receiver();
+        }
+    }
+
     /// Receives the next queued value without waiting for future sends, freeing one capacity slot.
     ///
     /// Only messages that have already claimed a queue slot are visible; held
@@ -62,9 +98,9 @@ impl<T> BoundedReceiver<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`TryRecvError::Empty`] when the queue is empty but a sender remains.
-    /// Returns [`TryRecvError::Disconnected`] once all senders have been dropped and the queue is
-    /// empty.
+    /// Returns `TryRecvError::Empty` when the queue is empty but a sender remains.
+    /// Returns [`TryRecvError::Disconnected`] once all senders have been dropped or the receiver
+    /// has been closed and the queue is empty.
     ///
     /// # Examples
     ///
@@ -97,8 +133,8 @@ impl<T> BoundedReceiver<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`RecvError::Disconnected`] once all senders have been dropped and the queue is
-    /// empty.
+    /// Returns [`RecvError::Disconnected`] once all senders have been dropped or the receiver has
+    /// been closed and the queue is empty.
     ///
     /// # Cancellation
     ///
@@ -155,6 +191,14 @@ impl<T> BoundedReceiver<T> {
     #[inline]
     pub fn is_disconnected(&self) -> bool {
         !self.shared.has_senders()
+    }
+
+    /// Returns whether the receiving side has been closed with [`close`](Self::close).
+    ///
+    /// Sender handles may still exist when this returns `true`.
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        !self.shared.has_receiver()
     }
 
     /// Returns `true` if no queued value has claimed a slot for delivery.
