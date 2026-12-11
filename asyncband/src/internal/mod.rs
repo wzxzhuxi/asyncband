@@ -35,6 +35,7 @@ use std::task::Waker;
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "signal",
     feature = "waitgroup",
     feature = "watch",
 ))]
@@ -67,6 +68,7 @@ pub mod coalesce;
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "signal",
     feature = "waitgroup",
     feature = "watch",
 ))]
@@ -136,6 +138,7 @@ pub mod waitlist;
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "signal",
     feature = "spmc",
     feature = "waitgroup",
     feature = "watch",
@@ -154,6 +157,7 @@ pub mod waker_batch;
     feature = "once",
     feature = "once-cell",
     feature = "phaser",
+    feature = "signal",
     feature = "waitgroup",
     feature = "watch",
 ))]
