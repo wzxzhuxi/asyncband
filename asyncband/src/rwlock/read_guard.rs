@@ -33,13 +33,19 @@ use crate::rwlock::access::ReadAccess;
 impl<T: ?Sized> RwLock<T> {
     /// Waits for a reader slot and returns a guard borrowing this lock.
     ///
-    /// An earlier queued writer must finish first. See [queue ordering](crate::rwlock) before
-    /// acquiring recursively.
+    /// An earlier queued writer must finish first. See the [module documentation](crate::rwlock)
+    /// for queue ordering.
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes the request and returns any permits already assigned to
-    /// it. Retrying joins the back of the queue.
+    /// Dropping an unpolled future has no effect. Dropping a pending future removes the request and
+    /// releases any reader slot already assigned to it. Retrying joins the back of the queue.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this method while holding a read guard for the same lock can deadlock if a writer
+    /// is queued ahead or the reader limit is one. Holding a write guard for the same lock while
+    /// awaiting this method deadlocks.
     pub async fn read(&self) -> RwLockReadGuard<'_, T> {
         RwLockReadGuard {
             access: ReadAccess::acquire(self).await,
@@ -58,13 +64,24 @@ impl<T: ?Sized> RwLock<T> {
 
 /// Shared access to a locked value borrowed for the guard lifetime.
 ///
-/// Created by [`RwLock::read`]. Dropping the guard releases its access.
+/// Created by [`RwLock::read`], [`RwLock::try_read`],
+/// [`RwLockWriteGuard::downgrade`](crate::rwlock::RwLockWriteGuard::downgrade),
+/// [`UpgradableRwLock::read`](crate::rwlock::UpgradableRwLock::read),
+/// [`UpgradableRwLock::try_read`](crate::rwlock::UpgradableRwLock::try_read), and
+/// [`RwLockUpgradableReadGuard::downgrade`](crate::rwlock::RwLockUpgradableReadGuard::downgrade).
+/// Dropping the guard releases its access.
 #[must_use = "dropping the guard releases its read access immediately"]
 pub struct RwLockReadGuard<'a, T: ?Sized> {
     pub(crate) access: ReadAccess<&'a RwLock<T>>,
 }
 
+// SAFETY: Moving `RwLockReadGuard<'_, T>` to another thread only grants `&T` access and releases a
+// read permit on drop without moving or dropping `T`, which is safe when `T: Sync`.
 unsafe impl<T: ?Sized + Sync> Send for RwLockReadGuard<'_, T> {}
+
+// SAFETY: `&RwLockReadGuard<'_, T>` exposes only `&T` and provides no `&RwLock<T>` accessor, so
+// sharing it across threads is safe when `T: Sync`.
+unsafe impl<T: ?Sized + Sync> Sync for RwLockReadGuard<'_, T> {}
 
 impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLockReadGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

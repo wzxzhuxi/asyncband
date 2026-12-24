@@ -42,6 +42,11 @@
 //! If all senders are dropped after publishing a final unseen value, each receiver can still
 //! observe that value once before [`RecvError::Disconnected`] is reported.
 //!
+//! # Thread safety
+//!
+//! [`Sender`] and [`Receiver`] are `Send` and `Sync` only when `T: Send + Sync`, matching the
+//! other shared-read primitives.
+//!
 //! # Examples
 //!
 //! ```
@@ -60,10 +65,12 @@
 
 use std::fmt;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::mem;
 use std::pin::Pin;
 use std::process;
 use std::sync::Arc;
+use std::sync::MutexGuard;
 use std::sync::atomic::AtomicBool;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
@@ -108,6 +115,7 @@ pub fn channel<T>(initial: T) -> (Sender<T>, Receiver<T>) {
             value: initial,
             version: 0,
         }),
+        thread_safety: PhantomData,
     });
     let sender = Sender {
         shared: shared.clone(),
@@ -163,6 +171,11 @@ struct Shared<T> {
     receivers: AtomicUsize,
     waiters: Mutex<WakerSet>,
     slot: Mutex<Slot<T>>,
+    // Require `T: Send + Sync` for cross-thread endpoints, matching the shared-read primitives;
+    // the exclusive slot mutex alone would make `Shared` `Sync` for any `T: Send`. Test builds do
+    // not report the unread field, so `expect` would be unfulfilled there.
+    #[allow(dead_code)]
+    thread_safety: PhantomData<std::sync::RwLock<T>>,
 }
 
 struct Slot<T> {
@@ -205,7 +218,7 @@ impl<T> Shared<T> {
 
     // Leave the old value with the caller so it can be dropped after unlocking. Borrowing the
     // input also keeps its destructor outside the lock if the version counter overflows.
-    fn publish(&self, slot: &mut Slot<T>, value: &mut T) -> WakerBatch {
+    fn publish_and_wake(&self, mut slot: MutexGuard<'_, Slot<T>>, value: &mut T) {
         let next_version = slot
             .version
             .checked_add(1)
@@ -214,10 +227,18 @@ impl<T> Shared<T> {
         mem::swap(&mut slot.value, value);
 
         let mut waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            self.version.store(next_version);
+            return;
+        }
+
+        let mut wakers = WakerBatch::new();
         // Detach registrations before publishing the new version to lock-free observers.
-        let wakers = waiters.take_all();
+        waiters.drain_into(&mut wakers);
         self.version.store(next_version);
-        wakers
+        drop(waiters);
+        drop(slot);
+        wakers.wake_all();
     }
 
     #[cold]
@@ -317,14 +338,12 @@ impl<T> Sender<T> {
     ///
     /// Panics if the channel has already published `u64::MAX` updates.
     pub fn send(&self, mut value: T) -> Result<(), SendError<T>> {
-        let mut wakers = {
-            let mut slot = self.shared.slot.lock();
-            if self.shared.receivers.load(Ordering::Acquire) == 0 {
-                return Err(SendError::new(value));
-            }
-            self.shared.publish(&mut slot, &mut value)
-        };
-        wakers.wake_all();
+        let slot = self.shared.slot.lock();
+        if self.shared.receivers.load(Ordering::Acquire) == 0 {
+            drop(slot);
+            return Err(SendError::new(value));
+        }
+        self.shared.publish_and_wake(slot, &mut value);
         Ok(())
     }
 
@@ -337,11 +356,8 @@ impl<T> Sender<T> {
     ///
     /// Panics if the channel has already published `u64::MAX` updates.
     pub fn send_replace(&self, mut value: T) -> T {
-        let mut wakers = {
-            let mut slot = self.shared.slot.lock();
-            self.shared.publish(&mut slot, &mut value)
-        };
-        wakers.wake_all();
+        let slot = self.shared.slot.lock();
+        self.shared.publish_and_wake(slot, &mut value);
         value
     }
 
@@ -399,7 +415,7 @@ impl<T> Drop for Receiver<T> {
 impl<T> Receiver<T> {
     /// Returns a clone of the current value without marking its version observed.
     ///
-    /// Use `T = Arc<U>` when the underlying state is expensive to clone.
+    /// Use `T = `[`Arc`]`<U>` when the underlying state is expensive to clone.
     ///
     /// # Deadlocks
     ///
@@ -452,8 +468,8 @@ impl<T> Receiver<T> {
     ///
     /// Intermediate updates may be coalesced. An unseen final version remains available after all
     /// senders have been dropped.
-    /// The returned value and observed version correspond to the same publication. Use `T = Arc<U>`
-    /// when cloning the underlying value is expensive.
+    /// The returned value and observed version correspond to the same publication. Use `T =
+    /// `[`Arc`]`<U>` when cloning the underlying value is expensive.
     ///
     /// # Errors
     ///
@@ -486,8 +502,9 @@ impl<T> Receiver<T> {
 
     /// Returns whether all senders have been dropped.
     ///
-    /// This does not mark the current version observed, so it may return `true` while a final
-    /// unseen value is still available through [`Receiver::changed`].
+    /// This does not mark the current version observed. Even if it returns `true`,
+    /// [`Receiver::has_changed`] can report a final unseen value that [`Receiver::changed`]
+    /// can mark observed or [`Receiver::recv`] can return.
     pub fn is_disconnected(&self) -> bool {
         self.shared.closed.load(Ordering::Acquire)
     }
@@ -525,4 +542,29 @@ impl<T> Drop for Change<'_, T> {
         }
         self.shared.unregister_change(self.seen, &mut self.token);
     }
+}
+
+#[cfg(doctest)]
+mod compile_fail_tests {
+    /// ```compile_fail
+    /// use std::cell::Cell;
+    ///
+    /// use asyncband::watch;
+    ///
+    /// fn assert_send<T: Send>() {}
+    ///
+    /// assert_send::<watch::Sender<Cell<u8>>>();
+    /// ```
+    struct SenderRequiresSyncPayload;
+
+    /// ```compile_fail
+    /// use std::cell::Cell;
+    ///
+    /// use asyncband::watch;
+    ///
+    /// fn assert_sync<T: Sync>() {}
+    ///
+    /// assert_sync::<watch::Receiver<Cell<u8>>>();
+    /// ```
+    struct ReceiverRequiresSyncPayload;
 }

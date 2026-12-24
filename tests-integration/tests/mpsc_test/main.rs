@@ -30,10 +30,12 @@ use tests_integration::expect_ready;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
 
-// Public channel contracts. The other suites cover backpressure, callbacks, and concurrency.
+// Public channel contracts. The other suites cover backpressure, callbacks, concurrency,
+// disconnection waits, and reservations.
 mod backpressure;
 mod callbacks;
 mod concurrency;
+mod disconnected;
 mod reservation;
 
 #[test]
@@ -222,6 +224,30 @@ fn cancelled_receive_does_not_consume_a_later_message() {
 }
 
 #[test]
+fn receive_after_cancellation_registers_its_own_waker() {
+    let (cancelled, cancelled_wakes) = WakeCounter::new();
+    let (waker, wakes) = WakeCounter::new();
+
+    let (tx, mut rx) = mpsc::bounded(1);
+    assert!(poll_with(pin!(rx.recv()), &cancelled).is_pending());
+    let mut receive = pin!(rx.recv());
+    assert!(poll_with(receive.as_mut(), &waker).is_pending());
+    tx.try_send(1).unwrap();
+    assert_eq!(cancelled_wakes.count(), 0);
+    assert_eq!(wakes.count(), 1);
+    assert_eq!(poll_with(receive.as_mut(), &waker), Poll::Ready(Ok(1)));
+
+    let (tx, mut rx) = mpsc::unbounded();
+    assert!(poll_with(pin!(rx.recv()), &cancelled).is_pending());
+    let mut receive = pin!(rx.recv());
+    assert!(poll_with(receive.as_mut(), &waker).is_pending());
+    tx.send(2).unwrap();
+    assert_eq!(cancelled_wakes.count(), 0);
+    assert_eq!(wakes.count(), 2);
+    assert_eq!(poll_with(receive.as_mut(), &waker), Poll::Ready(Ok(2)));
+}
+
+#[test]
 fn disconnected_sends_return_the_unsent_value() {
     let (tx, rx) = mpsc::bounded(1);
     tx.try_send(String::from("queued")).unwrap();
@@ -300,6 +326,19 @@ fn bounded_supports_full_usize_capacity_for_zero_sized_messages() {
     tx.try_reserve().unwrap().send(()).unwrap();
     assert_eq!(rx.try_recv(), Ok(()));
     assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[test]
+fn bounded_zero_sized_messages_wake_a_pending_receive() {
+    let (tx, mut rx) = mpsc::bounded::<()>(1);
+    let (waker, wakes) = WakeCounter::new();
+    for received in 1..=2 {
+        let mut recv = pin!(rx.recv());
+        assert!(poll_with(recv.as_mut(), &waker).is_pending());
+        tx.try_send(()).unwrap();
+        assert_eq!(wakes.count(), received);
+        assert_eq!(poll_with(recv.as_mut(), &waker), Poll::Ready(Ok(())));
+    }
 }
 
 #[test]

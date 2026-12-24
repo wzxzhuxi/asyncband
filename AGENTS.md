@@ -27,7 +27,7 @@ For architectural direction and design principles, see [DESIGN.md](DESIGN.md). F
 
 | Crate               | Purpose                                                                                              |
 | ------------------- | ---------------------------------------------------------------------------------------------------- |
-| `asyncband`         | Core library crate (`--no-default-features` by default; each primitive family is an opt-in feature). |
+| `asyncband`         | Core library crate (no default features enabled; each primitive family is an opt-in feature).        |
 | `tests-integration` | End-to-end concurrency and primitive behavior integration tests (`asyncband` with all features).     |
 | `benchmarks`        | Fixed-workload benchmark suite and runner; see [benchmarks/README.md](benchmarks/README.md).         |
 | `examples`          | Standalone runnable end-to-end scenarios; see [examples/AGENTS.md](examples/AGENTS.md).              |
@@ -38,16 +38,17 @@ For architectural direction and design principles, see [DESIGN.md](DESIGN.md). F
 Use `cargo x` as the single entrypoint for repository checks and automation (read `cargo x --help` and `<subcommand> --help` for options):
 
 ```shell
-cargo x build              # Compile all workspace packages and targets with all features
-cargo x check              # Check asyncband across --no-default-features, each feature, and all features
-cargo x test               # Run workspace tests with all asyncband features enabled (--no-capture supported)
-cargo x lint               # Run nightly clippy, rustfmt, taplo, typos, hawkeye, and docsrs rustdoc checks
-cargo x lint --fix         # Automatically apply clippy, rustfmt, taplo, and hawkeye fixes
-cargo x miri               # Run Miri memory-safety checks on unit and integration tests
-cargo x bench -- --test    # Smoke-test default fixed-workload benchmarks (see benchmarks/README.md)
+cargo x build                                # Compile all workspace packages and targets with all features
+cargo x check                                # Check asyncband across --no-default-features, each feature, and all features
+cargo x test                                 # Run workspace tests with all asyncband features enabled (--no-capture supported)
+cargo x lint                                 # Run nightly clippy, rustfmt, taplo, typos, hawkeye, and docsrs rustdoc checks
+cargo x lint --fix                           # Automatically apply clippy, rustfmt, taplo, and hawkeye fixes
+cargo x miri                                 # Run Miri memory-safety checks on unit and integration tests
+cargo x semver --release-version <VERSION>   # Check API compatibility against the latest published release
+cargo x bench -- --test                      # Smoke-test default fixed-workload benchmarks (see benchmarks/README.md)
 ```
 
-`cargo x check`, `cargo x lint`, and `cargo x miri` require a nightly toolchain; CI also verifies the workspace MSRV declared in `Cargo.toml`.
+`cargo x check`, `cargo x lint`, and `cargo x miri` require a nightly toolchain, and `cargo x semver` uses a `stable` toolchain (installing `cargo-semver-checks` if missing); CI also verifies the workspace MSRV declared in `Cargo.toml`.
 
 Use the shared [release skill](.agents/skills/release/SKILL.md) for release preparation, status checks, publication, and recovery. Its phase guides are the maintained release procedure; resume from the established candidate and completed steps. For an independent candidate check, use the [`release_verifier`](.codex/agents/release_verifier.toml) agent or follow the same verification guide directly.
 
@@ -75,7 +76,7 @@ Decision: [#257](https://github.com/apache/asyncband/pull/257).
 
 Keep each Markdown prose paragraph and list item on one source line. Format Markdown tables so their columns and separators align in the source. Keep skill resource links within the skill directory; reference other skills or agents by name and resolve repository paths from the supplied repository root.
 
-Write public API documentation from Asyncband's observable contracts. Start with a short action or query summary, then describe waiting conditions, ordering, ownership, and state changes relevant to callers. Keep implementation details out unless callers need them to use the API correctly. Use public API names as intra-doc link labels and hide private module paths in explicit link targets so internal layouts do not leak into rendered prose.
+Write public API documentation from Asyncband's observable contracts. Start with a short action or query summary, then describe waiting conditions, ordering, ownership, and state changes relevant to callers. Keep implementation details out unless callers need them to use the API correctly. Use public API names as intra-doc link labels and hide private module paths in explicit link targets so internal layouts do not leak into rendered prose. Public API documentation targets the single all-features docs.rs build verified by `cargo x lint`, where cross-feature intra-doc links are expected and validated.
 
 Use applicable sections in this order: `Returns`, `Errors`, `Cancellation`, `Panics`, `Deadlocks`, and `Examples`. Omit empty or redundant sections. Explain simple return values in the summary or body; reserve `Returns` for nontrivial outcomes, snapshots, or resource ownership. Document `Option::None` and boolean outcomes as return semantics, not errors. For `Result`, use `Errors` to explain failure conditions, returned ownership, and any state changes. Keep examples last and focused on useful behavior rather than mechanically demonstrating syntax, keeping `use` imports visible.
 

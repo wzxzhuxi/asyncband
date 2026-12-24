@@ -19,9 +19,13 @@ use std::cell::Cell;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Ready;
+use std::marker::PhantomData;
 use std::marker::PhantomPinned;
+use std::panic::AssertUnwindSafe;
 use std::panic::RefUnwindSafe;
 use std::panic::UnwindSafe;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use asyncband::barrier::Barrier;
 use asyncband::broadcast;
@@ -34,6 +38,7 @@ use asyncband::mpmc;
 use asyncband::mpsc;
 use asyncband::mutex::Mutex;
 use asyncband::mutex::MutexGuard;
+use asyncband::mutex::OwnedMappedMutexGuard;
 use asyncband::once::LazyCell;
 use asyncband::once::Once;
 use asyncband::once::OnceCell;
@@ -109,11 +114,13 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<WaitGroup>();
     assert_send_and_sync::<Mutex<i64>>();
     assert_send_and_sync::<MutexGuard<'_, i64>>();
+    assert_send_and_sync::<OwnedMappedMutexGuard<Cell<u8>, u8>>();
     assert_send_and_sync::<RwLock<i64>>();
     assert_send_and_sync::<UpgradableRwLock<i64>>();
     assert_send_and_sync::<RwLockUpgradableReadGuard<'_, i64>>();
     assert_send_and_sync::<OwnedRwLockReadGuard<i64>>();
     assert_send_and_sync::<RwLockReadGuard<'_, i64>>();
+    assert_send_and_sync::<RwLockReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_send_and_sync::<RwLockWriteGuard<'_, i64>>();
     assert_send_and_sync::<broadcast::mpmc::UnboundedSender<i64>>();
     assert_send_and_sync::<broadcast::mpmc::UnboundedReceiver<i64>>();
@@ -125,6 +132,7 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<broadcast::mpmc::TrySendError<i64>>();
     assert_send_and_sync::<oneshot::SendError<i64>>();
     assert_send_and_sync::<oneshot::Sender<i64>>();
+    assert_send_and_sync::<oneshot::Sender<Cell<u8>>>();
     assert_send_and_sync::<Closed>();
     assert_send_and_sync::<Phaser>();
     assert_send_and_sync::<PhaserParticipant>();
@@ -171,8 +179,6 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<spmc::BoundedReceiver<Cell<u8>>>();
     assert_send_and_sync::<watch::Sender<i64>>();
     assert_send_and_sync::<watch::Receiver<i64>>();
-    assert_send_and_sync::<watch::Sender<Cell<u8>>>();
-    assert_send_and_sync::<watch::Receiver<Cell<u8>>>();
     assert_send_and_sync::<watch::SendError<i64>>();
     assert_send_and_sync::<watch::RecvError>();
 }
@@ -183,7 +189,6 @@ fn movable_public_types_are_send() {
     fn assert_send_value<T: Send>(_: T) {}
 
     assert_send::<UpgradableRwLock<Cell<u8>>>();
-    assert_send::<RwLockReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_send::<MappedRwLockReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_send::<MappedRwLockWriteGuard<'_, Cell<u8>>>();
     assert_send::<OwnedMappedRwLockWriteGuard<(), Cell<u8>>>();
@@ -213,12 +218,14 @@ fn movable_public_types_are_send() {
     assert_send_value(once_cell.wait());
 
     let (unbounded_sender, mut unbounded_receiver) = mpsc::unbounded::<Cell<u8>>();
+    assert_send_value(unbounded_sender.disconnected());
     assert_send_value(unbounded_receiver.recv());
     drop(unbounded_sender);
 
     let (bounded_sender, mut bounded_receiver) = mpsc::bounded::<Cell<u8>>(1);
     assert_send_value(bounded_sender.send(Cell::new(0)));
     assert_send_value(bounded_sender.reserve());
+    assert_send_value(bounded_sender.disconnected());
     assert_send_value(bounded_receiver.recv());
 
     let (unbounded_sender, unbounded_receiver) = mpmc::unbounded::<Cell<u8>>();
@@ -281,6 +288,15 @@ fn movable_public_types_are_send() {
 }
 
 #[test]
+fn shared_public_types_are_sync() {
+    fn assert_sync<T: Sync>() {}
+
+    assert_sync::<oneshot::Sender<Rc<u8>>>();
+    assert_sync::<MappedRwLockWriteGuard<'_, std::sync::MutexGuard<'static, ()>>>();
+    assert_sync::<OwnedMappedMutexGuard<i32, std::sync::MutexGuard<'static, ()>>>();
+}
+
+#[test]
 fn public_types_are_unpin() {
     fn assert_unpin<T: Unpin>() {}
     fn assert_unpin_value<T: Unpin>(_: T) {}
@@ -300,7 +316,9 @@ fn public_types_are_unpin() {
     assert_unpin::<Once>();
     assert_unpin::<OnceCell<u32>>();
     assert_unpin::<OnceMap<String, u32>>();
+    assert_unpin::<OnceMap<PhantomPinned, u32>>();
     assert_unpin::<singleflight::Group<String, u32>>();
+    assert_unpin::<singleflight::Group<u32, PhantomPinned>>();
     assert_unpin::<Semaphore>();
     assert_unpin::<Shutdown>();
     assert_unpin::<ShutdownGuard>();
@@ -369,12 +387,76 @@ fn public_types_are_unpin() {
     let (bounded_tx, mut bounded_rx) = mpsc::bounded::<PhantomPinned>(1);
     assert_unpin_value(bounded_tx.send(PhantomPinned));
     assert_unpin_value(bounded_tx.reserve());
+    assert_unpin_value(bounded_tx.disconnected());
     assert_unpin_value(bounded_rx.recv());
+
+    let (unbounded_tx, mut unbounded_rx) = mpsc::unbounded::<PhantomPinned>();
+    assert_unpin_value(unbounded_tx.disconnected());
+    assert_unpin_value(unbounded_rx.recv());
 
     let (broadcast_tx, mut broadcast_rx) = broadcast::mpmc::unbounded::<PinnedClone>();
     let mut broadcast_rx2 = broadcast_tx.subscribe();
     assert_unpin_value(broadcast_rx.recv());
     assert_unpin_value(broadcast_rx2.recv_cloned());
+}
+
+#[test]
+fn once_and_singleflight_types_propagate_unwind_safety() {
+    #[expect(dead_code, reason = "only the field type matters")]
+    struct RefUnwindSafeOnly(&'static mut u8);
+    impl RefUnwindSafe for RefUnwindSafeOnly {}
+
+    struct Check<T>(PhantomData<T>);
+
+    trait Fallback {
+        const UNWIND_SAFE: bool = false;
+        const REF_UNWIND_SAFE: bool = false;
+    }
+
+    impl<T> Fallback for Check<T> {}
+
+    impl<T: UnwindSafe> Check<T> {
+        const UNWIND_SAFE: bool = true;
+    }
+
+    impl<T: RefUnwindSafe> Check<T> {
+        const REF_UNWIND_SAFE: bool = true;
+    }
+
+    macro_rules! assert_traits {
+        ($ty:ty, $unwind:literal, $ref_unwind:literal) => {
+            const _: () = assert!(matches!(
+                (Check::<$ty>::UNWIND_SAFE, Check::<$ty>::REF_UNWIND_SAFE),
+                ($unwind, $ref_unwind)
+            ));
+        };
+    }
+
+    assert_traits!(Once, true, true);
+    assert_traits!(OnceCell<u32>, true, true);
+    assert_traits!(OnceCell<AssertUnwindSafe<Cell<u8>>>, true, true);
+    assert_traits!(LazyCell<u32, Ready<u32>>, true, true);
+    assert_traits!(OnceMap<String, u32>, true, true);
+    assert_traits!(singleflight::Group<String, u32>, true, true);
+
+    assert_traits!(Cell<u8>, true, false);
+    assert_traits!(OnceCell<Cell<u8>>, true, false);
+    assert_traits!(OnceMap<String, Cell<u8>>, true, false);
+    assert_traits!(singleflight::Group<String, Cell<u8>>, true, false);
+
+    assert_traits!(OnceCell<Arc<Cell<u8>>>, false, false);
+    assert_traits!(OnceCell<&'static mut i32>, false, false);
+    assert_traits!(OnceMap<String, Arc<Cell<u8>>>, false, false);
+    assert_traits!(OnceMap<&'static mut i32, u32>, false, false);
+    assert_traits!(singleflight::Group<String, Arc<Cell<u8>>>, false, false);
+    assert_traits!(singleflight::Group<&'static mut i32, u32>, false, false);
+
+    assert_traits!(RefUnwindSafeOnly, false, true);
+    assert_traits!(OnceCell<RefUnwindSafeOnly>, false, false);
+    assert_traits!(OnceMap<String, RefUnwindSafeOnly>, false, false);
+    assert_traits!(OnceMap<RefUnwindSafeOnly, u32>, false, false);
+    assert_traits!(singleflight::Group<String, RefUnwindSafeOnly>, false, false);
+    assert_traits!(singleflight::Group<RefUnwindSafeOnly, u32>, false, false);
 }
 
 #[test]

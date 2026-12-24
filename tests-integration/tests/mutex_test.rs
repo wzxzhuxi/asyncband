@@ -26,16 +26,21 @@ use asyncband::mutex::*;
 use tests_integration::poll_once;
 
 #[test]
-fn test_try_lock_never_blocks() {
-    // Test that try_lock and try_lock_owned never block, even under contention
+fn try_lock_respects_a_handoff_until_the_waiter_is_cancelled() {
     let mutex = Arc::new(Mutex::new(9));
-    let _guard = mutex.try_lock().unwrap();
+    let guard = mutex.try_lock().unwrap();
+    assert!(mutex.try_lock().is_none());
+    assert!(mutex.try_lock_owned().is_none());
 
-    let result = mutex.try_lock();
-    assert!(result.is_none());
+    {
+        let mut waiting = pin!(mutex.lock());
+        assert!(poll_once(waiting.as_mut()).is_pending());
+        drop(guard);
 
-    let result = mutex.clone().try_lock_owned();
-    assert!(result.is_none());
+        assert!(mutex.try_lock().is_none());
+        assert!(mutex.try_lock_owned().is_none());
+    }
+    assert!(mutex.try_lock_owned().is_some());
 }
 
 #[tokio::test]
@@ -102,39 +107,57 @@ fn test_lock_panic_safety() {
     assert!(mutex.try_lock().is_some());
 }
 
-#[tokio::test]
-async fn test_owned_guard_panic_safety() {
+#[test]
+fn test_owned_guard_panic_safety() {
     let mutex = Arc::new(Mutex::new(0));
     let mutex_clone = mutex.clone();
 
-    let handle = tokio::spawn(async move {
-        let _guard = mutex_clone.clone().lock_owned().await;
+    let result = catch_unwind(AssertUnwindSafe(move || {
+        let _guard = mutex_clone.try_lock_owned().unwrap();
         panic!("owned guard panic");
-    });
+    }));
 
-    assert!(handle.await.is_err());
-
-    // Lock should be available after the panicked task
-    let guard = mutex.try_lock();
-    assert!(guard.is_some());
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 }
 
-#[tokio::test]
-async fn test_mapped_guard_panic_safety() {
-    // Test panic safety with mapped guards
-    let mutex = Arc::new(Mutex::new((66, vec![1, 2, 3])));
-    let mutex_clone = mutex.clone();
+#[test]
+fn test_mapped_guard_panic_safety() {
+    let mutex = Mutex::new((66, vec![1, 2, 3]));
 
-    let handle = tokio::spawn(async move {
-        let guard = mutex_clone.lock().await;
-        let _mapped = MutexGuard::map(guard, |data| &mut data.0);
-        panic!("mapped guard panic");
-    });
+    let guard = mutex.try_lock().unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MutexGuard::map(guard, |_| -> &mut i32 { panic!("guard projection panic") });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 
-    assert!(handle.await.is_err());
+    let guard = mutex.try_lock().unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MutexGuard::filter_map(guard, |_| -> Option<&mut i32> {
+            panic!("guard projection panic")
+        });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 
-    let guard = mutex.try_lock();
-    assert!(guard.is_some());
+    let mapped = MutexGuard::map(mutex.try_lock().unwrap(), |data| &mut data.1);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MappedMutexGuard::map(mapped, |_| -> &mut i32 {
+            panic!("mapped projection panic")
+        });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
+
+    let mapped = MutexGuard::map(mutex.try_lock().unwrap(), |data| &mut data.1);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MappedMutexGuard::filter_map(mapped, |_| -> Option<&mut i32> {
+            panic!("mapped projection panic")
+        });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 }
 
 #[tokio::test]
@@ -211,9 +234,49 @@ fn guard_mutex_returns_underlying_lock_without_shadowing_deref() {
     assert!(ptr::eq(borrowed_lock, &*slice_lock));
     drop(borrowed);
 
-    let owned = slice_lock.clone().try_lock_owned().unwrap();
+    let owned = slice_lock.try_lock_owned().unwrap();
     let owned_lock = OwnedMutexGuard::mutex(&owned).clone();
     assert!(Arc::ptr_eq(&owned_lock, &slice_lock));
     drop(owned);
     assert_eq!(&*owned_lock.try_lock().unwrap(), &[1, 2, 3]);
+}
+
+#[test]
+fn mapped_mutex_guards_preserve_lock_ownership() {
+    let mutex = Mutex::new((vec![1, 2], 3));
+    let guard = mutex.try_lock().unwrap();
+    let mapped = MutexGuard::map(guard, |value| &mut value.0);
+    let mut mapped = MappedMutexGuard::map(mapped, |values| &mut values[1]);
+    assert!(mutex.try_lock().is_none());
+    *mapped = 4;
+    drop(mapped);
+    assert_eq!(mutex.into_inner(), (vec![1, 4], 3));
+
+    for fallible_projection in [false, true] {
+        let mutex = Arc::new(Mutex::new(Some(vec![5, 6])));
+        let weak = Arc::downgrade(&mutex);
+        let guard = mutex.try_lock_owned().unwrap();
+        let mapped = if fallible_projection {
+            OwnedMutexGuard::filter_map(guard, Option::as_mut).unwrap()
+        } else {
+            OwnedMutexGuard::map(guard, |value| value.as_mut().unwrap())
+        };
+        let mut mapped = if fallible_projection {
+            let mapped =
+                OwnedMappedMutexGuard::filter_map(mapped, |values| values.get_mut(2)).unwrap_err();
+            assert!(mutex.try_lock().is_none());
+            OwnedMappedMutexGuard::filter_map(mapped, |values| values.first_mut()).unwrap()
+        } else {
+            OwnedMappedMutexGuard::map(mapped, |values| &mut values[0])
+        };
+        assert!(mutex.try_lock().is_none());
+        *mapped = 7;
+        drop(mapped);
+        let guard = mutex.try_lock().unwrap();
+        assert_eq!(guard.as_deref(), Some([7, 6].as_slice()));
+        drop(guard);
+
+        drop(mutex);
+        assert!(weak.upgrade().is_none());
+    }
 }

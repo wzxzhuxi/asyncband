@@ -24,13 +24,24 @@ use std::hash::RandomState;
 
 use crate::internal::coalesce::EntryTable;
 
-#[cfg(test)]
-mod tests;
-
-/// A hash map that runs computation only once for each key and stores the result.
+/// A map that coalesces concurrent computations by key and caches successful values.
 ///
-/// Every successful lookup returns an owned clone of `V`. Choose a cheaply cloned value type, such
-/// as `Arc<T>`, when entries are large or frequently shared.
+/// Each entry runs at most one computation at a time. Another caller can retry if the active
+/// computation panics or is cancelled, or if [`try_compute`](Self::try_compute) returns an error.
+/// [`remove`](Self::remove) and [`discard`](Self::discard) let new callers start fresh work for
+/// the same key while earlier callers finish independently.
+///
+/// Only the caller that ran the computation receives the error from `try_compute`.
+/// To cache both `Ok` and `Err`, use [`compute`](Self::compute) on a `OnceMap<K, Result<T, E>>`.
+///
+/// [`get`](Self::get), [`compute`](Self::compute), and [`try_compute`](Self::try_compute) return
+/// owned clones of `V`. Choose a cheaply cloned value type, such as `Arc<T>`, when entries are
+/// large or frequently shared.
+///
+/// # Deadlocks
+///
+/// Key comparisons and [`Borrow::borrow`] run while the map is locked. They must not reenter
+/// the same map, even for a different key. The computation itself runs outside the lock.
 pub struct OnceMap<K, V, S = RandomState> {
     table: EntryTable<K, V, S>,
 }
@@ -74,7 +85,7 @@ where
     K: Eq + Hash,
     V: Clone,
 {
-    /// Creates a new OnceMap with the default hasher.
+    /// Creates a new [`OnceMap`] with the default hasher.
     pub fn new() -> Self {
         Self::with_hasher(RandomState::new())
     }
@@ -86,8 +97,8 @@ where
     V: Clone,
     S: BuildHasher,
 {
-    /// Creates a new OnceMap with the given hasher.
-    pub fn with_hasher(hasher: S) -> Self {
+    /// Creates a new [`OnceMap`] with the given hasher.
+    pub const fn with_hasher(hasher: S) -> Self {
         Self {
             table: EntryTable::with_hasher(hasher),
         }
@@ -102,14 +113,17 @@ where
     ///
     /// # Cancellation
     ///
-    /// Dropping a caller that is waiting for a result does not cancel the active computation.
-    /// Dropping the caller executing `func` drops that attempt; another caller on the entry may
-    /// run its own `func`. Effects already performed by the cancelled attempt are not rolled back.
+    /// Joining an in-flight entry drops the duplicate `key` before waiting. Dropping a waiting call
+    /// does not interrupt the active computation. Dropping the call running `func` cancels that
+    /// attempt without undoing its effects. Another caller on the entry may run its own `func`.
+    /// If all callers drop while the computation is in flight, the map removes the abandoned
+    /// entry and drops its stored `key`.
     ///
     /// # Panics
     ///
     /// A panic in `func` propagates to its caller without publishing a value. Another caller may
-    /// retry the computation.
+    /// retry the computation. If `V::clone` panics, the value has already been published and the
+    /// panic does not evict it.
     ///
     /// # Deadlocks
     ///
@@ -137,19 +151,22 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error from this call's `func` only to this caller. Errors are not stored or
-    /// shared; another caller waiting on the entry may run its own `func`.
+    /// Only the caller whose `func` returns an error receives it. The error is never cached.
+    /// Another caller waiting on the entry may run its own `func`.
     ///
     /// # Cancellation
     ///
-    /// Dropping a caller that is waiting for a result does not cancel the active computation.
-    /// Dropping the caller executing `func` drops that attempt; another caller on the entry may
-    /// run its own `func`. Effects already performed by the cancelled attempt are not rolled back.
+    /// Joining an in-flight entry drops the duplicate `key` before waiting. Dropping a waiting call
+    /// does not interrupt the active computation. Dropping the call running `func` cancels that
+    /// attempt without undoing its effects. Another caller on the entry may run its own `func`.
+    /// If all callers drop while the computation is in flight, the map removes the abandoned
+    /// entry and drops its stored `key`.
     ///
     /// # Panics
     ///
     /// A panic in `func` propagates to its caller without publishing a value. Another caller may
-    /// retry the computation.
+    /// retry the computation. If `V::clone` panics, the value has already been published and the
+    /// panic does not evict it.
     ///
     /// # Deadlocks
     ///
@@ -169,7 +186,7 @@ where
 
     /// Returns a clone of the value for the given key without waiting.
     ///
-    /// Returns `None` when the key is absent or its computation is still in flight.
+    /// Returns [`None`] when the key is absent or its computation is still in flight.
     pub fn get<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -179,11 +196,11 @@ where
         entry.cell.get().cloned()
     }
 
-    /// Evicts `key` from the map without cloning any stored value.
+    /// Evicts `key` from the map without returning or cloning any stored value.
     ///
     /// Detaching an in-flight entry leaves callers that already joined that attempt unaffected,
     /// while preventing its result from being stored in the map and allowing later calls to start
-    /// fresh work. Use [`remove`](Self::remove) when a clone of a completed value is needed.
+    /// fresh work. Use [`remove`](Self::remove) to retrieve a completed value when evicting it.
     pub fn discard<Q>(&self, key: &Q)
     where
         K: Borrow<Q>,
@@ -192,18 +209,24 @@ where
         drop(self.table.remove(key));
     }
 
-    /// Evicts `key` from the map, returning a clone of its value if computation had completed.
+    /// Evicts `key` from the map and returns its stored value if computation had completed.
     ///
-    /// Returns `None` when `key` is absent or its computation is still in flight. Detaching an
+    /// Moves the value out without cloning when no other caller still holds a reference to the
+    /// evicted entry. Otherwise, returns a clone of the completed value.
+    ///
+    /// Returns [`None`] when `key` is absent or its computation is still in flight. Detaching an
     /// in-flight entry leaves callers that already joined that attempt unaffected while preventing
     /// its result from being stored in the map. Use [`discard`](Self::discard) to evict an entry
-    /// without cloning its value.
+    /// without returning or cloning its value.
+    ///
+    /// # Panics
+    ///
+    /// If `V::clone` panics, the entry has already been removed.
     pub fn remove<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let entry = self.table.remove(key)?;
-        entry.cell.get().cloned()
+        self.table.remove(key)?.into_value()
     }
 }

@@ -15,49 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! An unbounded fan-out channel with multiple senders and receivers.
-//!
-//! Sending publishes one value to every receiver that exists at that moment. Receivers advance
-//! independently, and a receiver created later starts with the next value rather than replaying
-//! earlier values.
-//!
-//! # Backlog and memory
-//!
-//! Published values remain in the shared backlog until every receiver that was eligible for them
-//! has advanced past them or been dropped. Because sending has no capacity limit, one stalled
-//! receiver can make that backlog exhaust available memory.
-//! [`UnboundedSender::retained_message_count`] reports its current length. Use [`bounded`] when
-//! producers should wait for the slowest receiver instead of growing the backlog.
-//!
-//! # Receivers
-//!
-//! [`UnboundedSender::subscribe`] and [`UnboundedReceiver::resubscribe`] add a receiver at the
-//! current publication boundary. They do not copy another receiver's unread backlog.
-//!
-//! # Example
-//!
-//! ```
-//! use asyncband::broadcast::mpmc::TryRecvError;
-//! use asyncband::broadcast::mpmc::unbounded;
-//!
-//! let (publisher, mut early) = unbounded();
-//! publisher.send("before subscription");
-//!
-//! let mut late = publisher.subscribe();
-//! publisher.send("after subscription");
-//!
-//! assert_eq!(*early.try_recv().unwrap(), "before subscription");
-//! assert_eq!(*early.try_recv().unwrap(), "after subscription");
-//! assert_eq!(*late.try_recv().unwrap(), "after subscription");
-//! assert_eq!(late.try_recv(), Err(TryRecvError::Empty));
-//! ```
-//!
-//! [`bounded`]: crate::broadcast::mpmc::bounded
-
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -67,10 +27,8 @@ use crate::broadcast::mpmc::error::RecvError;
 use crate::broadcast::mpmc::error::TryRecvError;
 use crate::broadcast::mpmc::unbounded::queue::Shared;
 use crate::broadcast::mpmc::unbounded::queue::Subscription;
-use crate::broadcast::mpmc::unbounded::segment::Shard;
 
 mod queue;
-mod segment;
 mod waiters;
 
 #[cfg(test)]
@@ -91,14 +49,14 @@ mod tests;
 /// assert_eq!(*receiver.try_recv().unwrap(), "ready");
 /// ```
 pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
-    let (shared, sub) = Shared::with_first_subscription();
-    let shard = NonNull::from(&shared.shard0);
-    let sender = UnboundedSender {
-        shared: shared.clone(),
-        shard,
-    };
-    let receiver = UnboundedReceiver::from_subscription(shared, sub);
-    (sender, receiver)
+    let (shared, sub) = Shared::channel();
+    (
+        UnboundedSender {
+            shared: shared.clone(),
+            shard: 0,
+        },
+        UnboundedReceiver { shared, sub },
+    )
 }
 
 /// A publishing handle for an unbounded broadcast channel.
@@ -107,13 +65,8 @@ pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
 /// drain the values already published for it and then observes disconnection.
 pub struct UnboundedSender<T> {
     shared: Arc<Shared<T>>,
-    shard: NonNull<Shard>,
+    shard: usize,
 }
-
-// SAFETY: `shard` points into `shared` (`Arc<Shared<T>>`), and `Shared<T>` is `Send + Sync` iff
-// `T: Send + Sync`.
-unsafe impl<T: Send + Sync> Send for UnboundedSender<T> {}
-unsafe impl<T: Send + Sync> Sync for UnboundedSender<T> {}
 
 impl<T> Clone for UnboundedSender<T> {
     #[inline]
@@ -215,7 +168,10 @@ impl<T> UnboundedSender<T> {
     #[must_use = "the receiver is dropped immediately if it is not retained"]
     pub fn subscribe(&self) -> UnboundedReceiver<T> {
         let sub = self.shared.subscribe();
-        UnboundedReceiver::from_subscription(self.shared.clone(), sub)
+        UnboundedReceiver {
+            shared: self.shared.clone(),
+            sub,
+        }
     }
 }
 
@@ -247,14 +203,9 @@ impl<T> Drop for UnboundedReceiver<T> {
 }
 
 impl<T> UnboundedReceiver<T> {
-    #[inline]
-    fn from_subscription(shared: Arc<Shared<T>>, sub: Subscription<T>) -> Self {
-        Self { shared, sub }
-    }
-
-    /// Waits for this receiver's next value and returns the channel's shared `Arc<T>`.
+    /// Waits for this receiver's next value and returns the channel's shared [`Arc`]`<T>`.
     ///
-    /// Receiving never clones `T`. The `Arc` outlives the value's stay in the backlog, so a
+    /// Receiving never clones `T`. The [`Arc`] outlives the value's stay in the backlog, so a
     /// caller that keeps it keeps the payload alive. Use
     /// [`recv_cloned`](UnboundedReceiver::recv_cloned) to take an owned value instead.
     ///
@@ -300,8 +251,9 @@ impl<T> UnboundedReceiver<T> {
     /// Waits for this receiver's next value and returns it as an owned `T`.
     ///
     /// The payload is moved out of the channel without cloning when this read reclaims the message
-    /// and nothing else still refers to it, such as an `Arc` kept from a shared receive or another
-    /// receiver's clone still in progress. Otherwise it is cloned with the channel unlocked.
+    /// and nothing else still refers to it, such as an [`Arc`] kept from a shared receive or
+    /// another receiver's clone still in progress. Otherwise it is cloned with the channel
+    /// unlocked.
     ///
     /// # Errors
     ///
@@ -344,11 +296,11 @@ impl<T> UnboundedReceiver<T> {
     }
 
     /// Attempts to take this receiver's next value without waiting for new messages, as the
-    /// channel's shared `Arc<T>`.
+    /// channel's shared [`Arc`]`<T>`.
     ///
     /// If a concurrent sender has already claimed the next message version and is still writing
     /// its slot, this call waits for that in-flight publication to finish before returning it.
-    /// See [`recv`](UnboundedReceiver::recv) for what keeping the `Arc` means, and
+    /// See [`recv`](UnboundedReceiver::recv) for what keeping the [`Arc`] means, and
     /// [`try_recv_cloned`](UnboundedReceiver::try_recv_cloned) to take an owned value instead.
     ///
     /// # Errors
@@ -439,7 +391,10 @@ impl<T> UnboundedReceiver<T> {
     #[must_use = "the receiver is dropped immediately if it is not retained"]
     pub fn resubscribe(&self) -> Self {
         let sub = self.shared.subscribe();
-        Self::from_subscription(self.shared.clone(), sub)
+        Self {
+            shared: self.shared.clone(),
+            sub,
+        }
     }
 
     /// Returns this receiver's unread value count.
@@ -543,11 +498,8 @@ impl<T> Recv<'_, T> {
 impl<T> Drop for Recv<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
-        let Some(receiver) = self.receiver.take() else {
-            return;
-        };
-        if receiver.sub.has_waiter() {
-            receiver.shared.clear_sub_waiter_fast(&mut receiver.sub);
+        if let Some(receiver) = self.receiver.take() {
+            receiver.shared.cancel_recv(&mut receiver.sub);
         }
     }
 }

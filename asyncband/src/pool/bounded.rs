@@ -94,7 +94,7 @@ use crate::pool::state::ObjectState;
 use crate::pool::state::PoolCore;
 
 /// The configuration of [`Pool`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolConfig {
     /// Maximum size of the [`Pool`]. Must be greater than zero.
@@ -113,24 +113,24 @@ impl PoolConfig {
     /// Creates a new [`PoolConfig`] for a pool with the given maximum size.
     ///
     /// [`Pool::new`] panics if `max_size` is zero.
-    pub fn new(max_size: usize) -> Self {
+    pub const fn new(max_size: usize) -> Self {
         Self {
             max_size,
-            queue_strategy: QueueStrategy::default(),
-            recycle_cancelled_strategy: RecycleCancelledStrategy::default(),
+            queue_strategy: QueueStrategy::Fifo,
+            recycle_cancelled_strategy: RecycleCancelledStrategy::Detach,
         }
     }
 
     /// Returns a new [`PoolConfig`] with the specified queue strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
+    pub const fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
         self.queue_strategy = queue_strategy;
         self
     }
 
     /// Returns a new [`PoolConfig`] with the specified recycle cancelled strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_recycle_cancelled_strategy(
+    pub const fn with_recycle_cancelled_strategy(
         mut self,
         recycle_cancelled_strategy: RecycleCancelledStrategy,
     ) -> Self {
@@ -142,7 +142,7 @@ impl PoolConfig {
 /// The current pool status.
 ///
 /// See [`Pool::status`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolStatus {
     /// The maximum size of the pool.
@@ -155,7 +155,7 @@ pub struct PoolStatus {
     pub idle_count: usize,
 }
 
-/// Generic runtime-agnostic object pool with a maximum size.
+/// Generic runtime-agnostic bounded object pool.
 ///
 /// See the [module level documentation](self) for more.
 pub struct Pool<M: ManageObject> {
@@ -165,11 +165,7 @@ pub struct Pool<M: ManageObject> {
     core: PoolCore<M::Object, M>,
 }
 
-impl<M> fmt::Debug for Pool<M>
-where
-    M: ManageObject,
-    M::Object: fmt::Debug,
-{
+impl<M: ManageObject> fmt::Debug for Pool<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = PoolConfig {
             max_size: self.max_size,
@@ -177,10 +173,9 @@ where
             recycle_cancelled_strategy: self.core.recycle_cancelled_strategy,
         };
         f.debug_struct("Pool")
-            .field("slots", &self.core.slots)
             .field("config", &config)
-            .field("permits", &self.permits)
-            .finish()
+            .field("available_capacity", &self.permits.available_permits())
+            .finish_non_exhaustive()
     }
 }
 
@@ -210,10 +205,12 @@ impl<M: ManageObject> Pool<M> {
     /// Creates objects until the pool approaches `target_idle` idle objects.
     ///
     /// The pool reserves only capacity that is immediately available and never waits for
-    /// checked-out objects. Existing idle objects count toward the target, and the pool's
-    /// maximum size is never exceeded. Targets above the maximum size are treated as the maximum.
-    /// Concurrent calls and checkouts can change the observed idle count while this method is
-    /// running, so the target is the best effort rather than a postcondition.
+    /// checked-out objects. Each creation reserves a single slot, so concurrent [`Pool::get`] calls
+    /// can use the remaining capacity while an object is being created. Existing idle objects count
+    /// toward the target, and the pool's maximum size is never exceeded. Targets above the maximum
+    /// size are treated as the maximum. Concurrent calls and checkouts can change the observed idle
+    /// count while this method is running, so the target is the best effort rather than a
+    /// postcondition.
     ///
     /// # Returns
     ///
@@ -222,63 +219,41 @@ impl<M: ManageObject> Pool<M> {
     ///
     /// # Errors
     ///
-    /// Returns an error from [`ManageObject::create`]. Objects created before the failure remain
-    /// in the pool.
+    /// Returns an error from [`ManageObject::create`]. Objects created before the failure were
+    /// already added to the pool and are not rolled back.
     ///
     /// # Cancellation
     ///
-    /// Cancelling this operation releases all reserved capacity. Objects created before
-    /// cancellation remain idle in the pool; the in-progress [`ManageObject::create`] future is
-    /// dropped.
+    /// Cancelling this operation drops the in-progress [`ManageObject::create`] future and releases
+    /// its reserved slot. Objects created before cancellation were already added to the pool and
+    /// are not rolled back. Retrying starts a new replenishment from the current idle count.
     pub async fn replenish_to(&self, target_idle: usize) -> Result<usize, M::Error> {
         let target_idle = target_idle.min(self.max_size);
-        if target_idle == 0 {
-            return Ok(0);
-        }
-        let needed = {
-            let slots = self.core.slots.lock();
-            let idle_count = slots.idle_count();
-            let missing_idle = target_idle.saturating_sub(idle_count);
-            let available_slots = self.permits.available_permits().saturating_sub(idle_count);
-            missing_idle.min(available_slots)
-        };
-        let reserved = self.permits.drain_permits(needed);
-        if reserved == 0 {
-            return Ok(0);
-        }
-        let mut reservation = PermitReservation {
-            permits: &self.permits,
-            reserved,
-        };
-
-        let to_create = {
-            let slots = self.core.slots.lock();
-            let idle_count = slots.idle_count();
-
-            // Idle objects occupy pool slots without holding permits. Available permits plus this
-            // reservation represent capacity not committed to other checkouts, creations, or
-            // replenishments; subtracting idle objects leaves the slots this call may create.
-            let uncommitted_capacity = self
-                .permits
-                .available_permits()
-                .checked_add(reservation.reserved)
-                .expect("invariant broken: semaphore capacity must not overflow");
-            let available_slots = uncommitted_capacity.saturating_sub(idle_count);
-            target_idle
-                .saturating_sub(idle_count)
-                .min(reservation.reserved)
-                .min(available_slots)
-        };
-        reservation.release(reservation.reserved - to_create);
-
         let mut replenished = 0;
-        for _ in 0..to_create {
+        while replenished < target_idle {
+            let reservation = {
+                let slots = self.core.slots.lock();
+                let idle_count = slots.idle_count();
+                // Idle objects occupy pool slots without holding permits. Keep `idle_count`
+                // stable while reserving capacity and serialize replenishments; concurrent
+                // checkouts already hold a permit before inspecting the idle queue or creating an
+                // object.
+                if idle_count >= target_idle
+                    || self.permits.available_permits() <= idle_count
+                    || !self.permits.try_acquire(1)
+                {
+                    break;
+                }
+                PermitReservation(&self.permits)
+            };
+
             let object = self.core.manager.create().await?;
             let state = ObjectState::new(object);
             self.core.slots.lock().add_idle(state);
             replenished += 1;
-            // A waiting checkout can use this object while the next creation is in progress.
-            reservation.release(1);
+            // Release the slot after the object is idle so other replenishers never count it as
+            // free capacity.
+            drop(reservation);
         }
 
         Ok(replenished)
@@ -304,6 +279,18 @@ impl<M: ManageObject> Pool<M> {
     /// the capacity queue. Objects already detached by failed recycling checks stay detached.
     /// Cancelling while [`ManageObject::is_recyclable`] is checking an idle object
     /// follows [`PoolConfig::recycle_cancelled_strategy`].
+    ///
+    /// # Panics
+    ///
+    /// If [`ManageObject::is_recyclable`] panics, [`PoolConfig::recycle_cancelled_strategy`]
+    /// determines whether the pool detaches the checked object or returns it to the idle queue.
+    /// The pool releases the reserved capacity in either case.
+    ///
+    /// # Deadlocks
+    ///
+    /// [`ManageObject::create`], [`ManageObject::is_recyclable`], and [`ManageObject::on_detached`]
+    /// must not reenter `get` on the same pool when no capacity is available. The nested call can
+    /// wait for capacity held by this call.
     pub async fn get(self: &Arc<Self>) -> Result<Object<M>, M::Error> {
         self.permits.acquire(1).await;
         let permit = CheckoutPermit(Some(&self.permits));
@@ -313,8 +300,8 @@ impl<M: ManageObject> Pool<M> {
 
     /// Retains idle objects for which `f` returns `true`.
     ///
-    /// Checked-out objects are skipped and may return to the pool later. Detachment hooks run
-    /// after the lock is released.
+    /// Checked-out objects are skipped and may return to the pool later. The pool releases its
+    /// lock before dropping `f`, even if `f` panics. Detachment hooks run after `f` is dropped.
     ///
     /// # Returns
     ///
@@ -332,13 +319,17 @@ impl<M: ManageObject> Pool<M> {
     /// terminate if the pool is dropped.
     ///
     /// ```rust,no_run
-    /// # use std::convert::Infallible;
-    /// # use std::sync::Arc;
-    /// # use std::time::Duration;
-    /// # use asyncband::pool::ManageObject;
-    /// # use asyncband::pool::ObjectStatus;
-    /// # use asyncband::pool::bounded::Pool;
-    /// # use asyncband::pool::bounded::PoolConfig;
+    /// use std::convert::Infallible;
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    ///
+    /// use asyncband::pool::ManageObject;
+    /// use asyncband::pool::ObjectStatus;
+    /// use asyncband::pool::bounded::Pool;
+    /// use asyncband::pool::bounded::PoolConfig;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() {
     /// let interval = Duration::from_secs(30);
     /// let max_age = Duration::from_secs(60);
     ///
@@ -371,6 +362,7 @@ impl<M: ManageObject> Pool<M> {
     ///         }
     ///     }
     /// });
+    /// # }
     /// ```
     pub fn retain(
         &self,
@@ -391,22 +383,12 @@ impl<M: ManageObject> Pool<M> {
     }
 }
 
-struct PermitReservation<'a> {
-    permits: &'a Semaphore,
-    reserved: usize,
-}
-
-impl PermitReservation<'_> {
-    fn release(&mut self, n: usize) {
-        assert!(n <= self.reserved, "released more permits than reserved");
-        self.reserved -= n;
-        self.permits.release(n);
-    }
-}
+/// Holds one slot for an object being created by `Pool::replenish_to`.
+struct PermitReservation<'a>(&'a Semaphore);
 
 impl Drop for PermitReservation<'_> {
     fn drop(&mut self) {
-        self.permits.release(self.reserved);
+        self.0.release(1);
     }
 }
 
@@ -441,6 +423,7 @@ impl Drop for CheckoutPermit<'_> {
 ///
 /// This object implements [`Drop`] that returns the underlying object to the pool on drop. You may
 /// call [`Object::detach`] to detach the object from the pool before dropping it.
+#[must_use = "dropping the object returns it to the pool and releases its capacity slot"]
 pub struct Object<M: ManageObject> {
     state: Option<ObjectState<M::Object>>,
     pool: Weak<Pool<M>>,
@@ -452,9 +435,14 @@ where
     M::Object: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Object")
-            .field("state", &self.state)
-            .finish()
+        match &self.state {
+            Some(state) => f
+                .debug_struct("Object")
+                .field("object", &state.o)
+                .field("status", &state.status)
+                .finish(),
+            None => f.debug_struct("Object").finish_non_exhaustive(),
+        }
     }
 }
 
@@ -499,7 +487,9 @@ impl<M: ManageObject> AsMut<M::Object> for Object<M> {
 impl<M: ManageObject> Object<M> {
     /// Detaches the object from the [`Pool`].
     ///
-    /// This reduces the size of the pool by one.
+    /// `detach` consumes the [`Object`] and reduces the pool size by one. It releases the capacity
+    /// slot to waiting [`Pool::get`] calls when it returns or unwinds from
+    /// [`ManageObject::on_detached`]. Keeping the returned `M::Object` does not hold the slot.
     ///
     /// If the pool still exists, its manager may modify the detached object in
     /// [`ManageObject::on_detached`].
@@ -513,7 +503,7 @@ impl<M: ManageObject> Object<M> {
     }
 
     /// Returns the status of the object.
-    pub fn status(&self) -> ObjectStatus {
+    pub const fn status(&self) -> ObjectStatus {
         // INVARIANT: `state` is `Some` until this object is detached or dropped.
         self.state.as_ref().unwrap().status
     }

@@ -15,19 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::fmt;
 use std::sync;
 use std::sync::PoisonError;
-#[cfg(test)]
 use std::sync::TryLockError;
 
 pub struct Mutex<T: ?Sized>(sync::Mutex<T>);
-
-impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 impl<T> Mutex<T> {
     pub const fn new(t: T) -> Self {
@@ -38,7 +30,6 @@ impl<T> Mutex<T> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(test)]
     pub fn try_lock(&self) -> Option<sync::MutexGuard<'_, T>> {
         match self.0.try_lock() {
             Ok(guard) => Some(guard),

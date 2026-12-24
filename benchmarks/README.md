@@ -23,15 +23,28 @@ Following [Benchmark In Milliseconds](https://matklad.github.io/2026/10/05/bench
 
 ## Timing Contract
 
-`Bencher` times only the measured operation loop or barrier-gated parallel window. Runtime worker creation and teardown and reusable fixture setup happen outside the clock, whereas single-use primitives (`oneshot`, `Once`, `Completion`, `WaitGroup`, `Shutdown`) and per-batch task spawns execute inside the timed round as part of their workload contract, while each repetition still starts from fresh state. Hand-polled scenarios stack-pin waiter futures with `std::pin::pin!`, and wakeup scenarios poll all woken waiters to `Poll::Ready` unless cancellation itself is under test.
+`Bencher` times only the measured operation loop or barrier-gated parallel window. Runtime worker creation and teardown and reusable fixture setup happen outside the clock, whereas single-use primitives (such as `oneshot`, `Latch`, `Once`, `OnceCell`, `Completion`, `WaitGroup`, `Shutdown`) and per-batch task spawns execute inside the timed round as part of their workload contract, while each repetition still starts from fresh state. Hand-polled scenarios stack-pin waiter futures with `std::pin::pin!`, and wakeup scenarios poll all woken waiters to `Poll::Ready` unless cancellation itself is under test.
 
 ## Suite Roles
 
 One `benchmarks` target (`cargo x bench`) unifies three complementary views:
 
 1. **Self-comparison (`--baseline-only`)**: runs only the reference implementation on matching scenarios, covering fast-path operations, stack-pinned handoffs, and targeted cancellation or reclamation checks on Asyncband's own state machines.
-2. **Classic concurrency workloads**: single-thread batch queues (`seq-batch`), scheduled Tokio `multi_thread` (`4w`) and `current_thread` topologies (`1p1c`, `4p1c`, `1p4c`, `4p4c`, `1p4r`, `request-reply`), and contended locks, semaphores, watch, and wait groups.
-3. **Ecosystem comparisons (`--peers-only`)**: filters to multi-implementation comparisons using contract-matched adapters against `tokio::sync`, `flume`, `async-channel`, `async-broadcast`, and `tokio_util::task::TaskTracker`. Lossless bounded broadcast excludes Tokio's overwrite-on-full channel, unbackpressured broadcast sizes bounded rings for the full batch so no values drop, and `-shared` broadcast controls wrap owning peers' messages in `Arc` to match Asyncband's shared `Arc<T>` delivery contract.
+2. **Classic concurrency workloads**: single-thread batch queues (`seq-batch`), scheduled Tokio `multi_thread` (`4w`) and `current_thread` topologies (such as `1p1c`, `4p1c`, `1p4c`, `4p4c`, `1p4r`, `4p4r`, `4p1r`, `1w4r`, `request-reply`), and contended locks, semaphores, watch, and wait groups.
+3. **Ecosystem comparisons (`--peers-only`)**: filters to multi-implementation comparisons using contract-matched adapters against `tokio::sync`, `flume`, `async-channel`, `crossfire`, `kanal`, `async-broadcast`, and `tokio_util::task::TaskTracker`. Lossless bounded broadcast excludes Tokio's overwrite-on-full channel, unbackpressured broadcast sizes bounded rings for the full batch so no values drop, and `-shared` broadcast controls wrap owning peers' messages in `Arc` to match Asyncband's shared `Arc<T>` delivery contract.
+
+## Bounded MPMC and SPMC
+
+The four-consumer `tasks` and `sustained` scenarios run on four Tokio workers. A round creates one queue and its tasks, sends a disjoint range of values per producer and drains the queue. The short batch contains 16,384 messages. The sustained batch keeps the same queue and tasks alive for 2,097,152 messages at capacity 64 or 4096. To compare lifetimes at equal total work, run 128 short rounds and one sustained round at the same capacity.
+
+```shell
+cargo x bench -- mc/bounded/tasks- 4c-cap64 --rounds 128 --raw
+cargo x bench -- mc/bounded/sustained- 4c-cap64 --rounds 1 --raw
+cargo x bench -- mc/bounded/sustained- cap4096 --raw
+cargo x bench -- mc/bounded/threads- --raw
+```
+
+The `threads` scenarios use one dedicated OS thread per endpoint and retry `try_send` and `try_recv` on full and empty queues. Each producer sends one message per round. All threads share one queue per sample, start at a barrier and finish when the last sender drops and the queue drains. Timing excludes thread creation, joins and verification. Both workload families check the received count and checksum. Compare elapsed times only for equal message counts within a topology.
 
 ## Usage
 

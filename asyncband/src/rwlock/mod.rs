@@ -205,13 +205,31 @@ impl<T: ?Sized> RwLock<T> {
     /// Borrows the value exclusively through an exclusive borrow of the lock itself.
     ///
     /// This requires no acquisition because existing guards prevent borrowing the lock mutably.
-    pub fn get_mut(&mut self) -> &mut T {
+    pub const fn get_mut(&mut self) -> &mut T {
         self.c.get_mut()
     }
 }
 
 #[cfg(doctest)]
 mod compile_fail_tests {
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
+    /// use asyncband::rwlock::RwLockReadGuard;
+    ///
+    /// fn assert_sync<T: Sync>() {}
+    /// assert_sync::<RwLockReadGuard<'_, Cell<u8>>>();
+    /// ```
+    struct SharingReadGuardRequiresSyncValue;
+
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
+    /// use asyncband::rwlock::MappedRwLockWriteGuard;
+    ///
+    /// fn assert_sync<T: Sync>() {}
+    /// assert_sync::<MappedRwLockWriteGuard<'_, Cell<u8>>>();
+    /// ```
+    struct SharingMappedWriteGuardRequiresSyncProjection;
+
     /// ```compile_fail
     /// use asyncband::rwlock::RwLockWriteGuard;
     ///

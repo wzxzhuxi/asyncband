@@ -80,7 +80,6 @@ pub struct Condvar {
     waiters: Mutex<WaitList<WaitState>>,
 }
 
-#[derive(Debug)]
 enum WaitState {
     Waiting(Waker),
     NotifiedOne,
@@ -108,15 +107,7 @@ impl Default for Condvar {
 }
 
 impl Condvar {
-    /// Creates a new condition variable
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use asyncband::condvar::Condvar;
-    ///
-    /// let cvar = Condvar::new();
-    /// ```
+    /// Creates a new condition variable.
     pub const fn new() -> Condvar {
         Condvar {
             waiters: Mutex::new(WaitList::new()),
@@ -172,11 +163,11 @@ impl Condvar {
     ///
     /// # Cancellation
     ///
-    /// Dropping the future releases any guard it owns and removes this wait; the original guard
-    /// is not returned to the caller. If the task was selected by [`notify_one`](Self::notify_one)
-    /// but has not yet reacquired the mutex, the notification is
-    /// passed to another task that is waiting at that point, if one exists. It is never buffered
-    /// for a future waiter.
+    /// Dropping an unpolled future drops the guard and releases the mutex without registering a
+    /// wait. Dropping a pending future removes the wait without returning the guard. If
+    /// [`notify_one`](Self::notify_one) selected this task before it reacquired the mutex, the
+    /// notification passes to another current waiter, if any. It is never buffered for a future
+    /// waiter.
     pub async fn wait<'a, T: ?Sized>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
         let mutex = MutexGuard::mutex(&guard);
         let notify_one_baton = Wait {
@@ -185,9 +176,7 @@ impl Condvar {
         }
         .await;
         let guard = mutex.lock().await;
-        if let Some(baton) = notify_one_baton {
-            baton.complete();
-        }
+        notify_one_baton.complete();
         guard
     }
 
@@ -198,9 +187,10 @@ impl Condvar {
     ///
     /// # Cancellation
     ///
-    /// Dropping the future releases any guard it owns without returning it to the caller.
-    /// Notifications are transferred to another current waiter under the same conditions as
-    /// [`wait`](Self::wait); they are never saved for a future waiter.
+    /// Dropping an unpolled future drops the guard and releases the mutex without registering a
+    /// wait. Dropping a pending future removes the wait and releases its owned
+    /// [`Arc`](std::sync::Arc) to the mutex. Notifications pass to another current waiter under the
+    /// same conditions as in [`wait`](Self::wait).
     pub async fn wait_owned<T: ?Sized>(&self, guard: OwnedMutexGuard<T>) -> OwnedMutexGuard<T> {
         let mutex = OwnedMutexGuard::mutex(&guard).clone();
         let notify_one_baton = Wait {
@@ -209,22 +199,21 @@ impl Condvar {
         }
         .await;
         let guard = mutex.lock_owned().await;
-        if let Some(baton) = notify_one_baton {
-            baton.complete();
-        }
+        notify_one_baton.complete();
         guard
     }
 
     /// Waits on this condition variable while `condition` returns `true`, returning the guard once
     /// `condition` evaluates to `false`.
     ///
-    /// `condition` is checked under the lock before waiting and after every wakeup; if it is
-    /// already `false` on entry, this method returns immediately without waiting.
+    /// `condition` runs under the lock on the first poll and after each wakeup once the mutex has
+    /// been reacquired. If it initially returns `false`, the guard is returned immediately.
     ///
     /// # Cancellation
     ///
-    /// Each wait iteration has the same cancellation semantics as [`wait`](Self::wait). Cancelling
-    /// drops the mutex guard; mutations already made by `condition` are not rolled back.
+    /// Dropping an unpolled future drops the guard without evaluating `condition`. Cancelling
+    /// releases any guard it holds. Changes already made by `condition` are not rolled back. Each
+    /// wait follows the cancellation rules of [`wait`](Self::wait).
     ///
     /// # Panics
     ///
@@ -277,14 +266,15 @@ impl Condvar {
     /// Waits on this condition variable while `condition` returns `true`, returning the owned
     /// guard once `condition` evaluates to `false`.
     ///
-    /// `condition` is checked under the lock before waiting and after every wakeup; if it is
-    /// already `false` on entry, this method returns immediately without waiting.
+    /// `condition` runs under the lock on the first poll and after each wakeup once the mutex has
+    /// been reacquired. If it initially returns `false`, the guard is returned immediately.
     ///
     /// # Cancellation
     ///
-    /// Each wait iteration has the same cancellation semantics as
-    /// [`wait_owned`](Self::wait_owned). Cancelling drops the owned mutex guard; mutations already
-    /// made by `condition` are not rolled back.
+    /// Dropping an unpolled future drops the guard without evaluating `condition`. Cancelling
+    /// releases any guard it holds and the owned [`Arc`](std::sync::Arc) to the mutex. Changes
+    /// already made by `condition` are not rolled back. Each wait follows the cancellation rules of
+    /// [`wait_owned`](Self::wait_owned).
     ///
     /// # Panics
     ///
@@ -350,7 +340,7 @@ impl<'a, G> Future for Wait<'a, G>
 where
     G: Unpin,
 {
-    type Output = Option<NotifyOneBaton<'a>>;
+    type Output = NotifyOneBaton<'a>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -371,14 +361,14 @@ where
             WaitPhase::Done => panic!("wait future polled after completion"),
         };
         let mut waiters = this.condvar.waiters.lock();
-        let notify_one_baton = match waiters.waiter_mut(index) {
+        let condvar = match waiters.waiter_mut(index) {
             WaitState::Waiting(waker) => {
                 let old_waker = update_waker(waker, cx.waker());
                 drop(waiters);
                 drop(old_waker);
                 return Poll::Pending;
             }
-            WaitState::NotifiedOne => Some(NotifyOneBaton::new(this.condvar)),
+            WaitState::NotifiedOne => Some(this.condvar),
             WaitState::NotifiedAll => None,
         };
 
@@ -386,7 +376,7 @@ where
         this.phase = WaitPhase::Done;
         drop(waiters);
         drop(waiter);
-        Poll::Ready(notify_one_baton)
+        Poll::Ready(NotifyOneBaton { condvar })
     }
 }
 
@@ -419,13 +409,7 @@ struct NotifyOneBaton<'a> {
     condvar: Option<&'a Condvar>,
 }
 
-impl<'a> NotifyOneBaton<'a> {
-    fn new(condvar: &'a Condvar) -> Self {
-        Self {
-            condvar: Some(condvar),
-        }
-    }
-
+impl NotifyOneBaton<'_> {
     fn complete(mut self) {
         self.condvar = None;
     }

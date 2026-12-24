@@ -30,7 +30,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
-use std::task::ready;
 
 use crate::internal::once_state::InitGuard;
 use crate::internal::once_state::OnceState;
@@ -52,13 +51,15 @@ use crate::internal::value_cell::ValueCell;
 /// naturally requires those stored types to be `Send`.
 ///
 /// `LazyCell` represents one asynchronous initialization attempt. If initialization needs
-/// access-time arguments or should retry after returning an error, use `OnceCell::get_or_try_init`
-/// instead. A `Result` may still be the stored value when an error should be cached.
+/// access-time arguments or should retry after returning an error, use
+/// [`OnceCell::get_or_try_init`](crate::once::OnceCell::get_or_try_init) instead. A `Result` may
+/// still be the stored value when an error should be cached.
 ///
 /// # Poisoning
 ///
-/// A panic while creating or polling the initialization future permanently poisons the cell. The
-/// panic is propagated to its caller, and future calls to any forcing method panic.
+/// A panic while creating or polling the initialization future or dropping the completed future
+/// permanently poisons the cell. The panic propagates to the caller, and all later forcing calls
+/// panic.
 ///
 /// # Examples
 ///
@@ -129,9 +130,9 @@ unsafe impl<T: Send + Sync, Fut: Send, F: Send> Sync for LazyCell<T, Fut, F> {}
 // Keep mutually exclusive phases in an enum so an inline future shares storage with its
 // initializer instead of making the cell large enough to hold both at once.
 enum State<F, Fut> {
-    Initializer(Option<F>),
+    Initializer(F),
     Attempt(Fut),
-    Complete,
+    Empty,
 }
 
 impl<T, Fut, F> LazyCell<T, Fut, F> {
@@ -173,7 +174,7 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
     {
         Self {
             value: ValueCell::empty(),
-            state: UnsafeCell::new(State::Initializer(Some(initializer))),
+            state: UnsafeCell::new(State::Initializer(initializer)),
             once: OnceState::new(false),
             poisoned: AtomicBool::new(false),
         }
@@ -181,7 +182,7 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
 
     /// Returns a shared reference to the initialized value, if available.
     ///
-    /// This method never starts initialization or waits for an active attempt. It returns `None`
+    /// This method never starts initialization or waits for an active attempt. It returns [`None`]
     /// when the cell is uninitialized, initializing, or poisoned.
     #[inline]
     pub fn get(this: &Self) -> Option<&T> {
@@ -190,7 +191,7 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
 
     /// Returns an exclusive reference to the initialized value, if available.
     ///
-    /// This method never starts initialization. It returns `None` when the cell is uninitialized
+    /// This method never starts initialization. It returns [`None`] when the cell is uninitialized
     /// or poisoned.
     #[inline]
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
@@ -218,19 +219,20 @@ where
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending call preserves the initialization future in the cell. A later caller
-    /// resumes that same future instead of invoking the initializer again. Already performed
-    /// effects remain in place; initialization does not continue without a caller polling it.
+    /// Dropping a waiting call unregisters only that wait and leaves the active caller running.
+    /// Dropping the call driving initialization preserves the future in the cell. A waiting or
+    /// later caller resumes that same future without invoking the initializer again. Effects
+    /// already performed remain in place. Initialization advances only when a caller polls it.
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Panics if the cell is poisoned. A panic while creating or polling the initialization
+    /// future or dropping the completed future propagates to the caller and poisons the cell.
     ///
     /// # Deadlocks
     ///
-    /// The initializer must not await forced access to the same cell, because it would wait for
-    /// its own completion.
+    /// The initializer or initialization future must not await forced access to the same cell,
+    /// because it would wait for its own completion.
     ///
     /// # Examples
     ///
@@ -264,8 +266,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Panics if the cell is poisoned. A panic while creating or polling the initialization
+    /// future or dropping the completed future propagates to the caller and poisons the cell.
     ///
     /// # Examples
     ///
@@ -297,19 +299,20 @@ where
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending call preserves the initialization future in the cell. A later caller
-    /// resumes that same future instead of invoking the initializer again. Already performed
-    /// effects remain in place; initialization does not continue without a caller polling it.
+    /// Dropping a waiting call unregisters only that wait and leaves the active caller running.
+    /// Dropping the call driving initialization preserves the future in the cell. A waiting or
+    /// later caller resumes that same future without invoking the initializer again. Effects
+    /// already performed remain in place. Initialization advances only when a caller polls it.
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Panics if the cell is poisoned. A panic while creating or polling the initialization
+    /// future or dropping the completed future propagates to the caller and poisons the cell.
     ///
     /// # Deadlocks
     ///
-    /// The initializer must not await forced access to the same cell, because it would wait for
-    /// its own completion.
+    /// The initializer or initialization future must not await forced access to the same cell,
+    /// because it would wait for its own completion.
     ///
     /// # Examples
     ///
@@ -372,8 +375,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Panics if the cell is poisoned. A panic while creating or polling the initialization
+    /// future or dropping the completed future propagates to the caller and poisons the cell.
     ///
     /// # Examples
     ///
@@ -410,7 +413,7 @@ where
             poll_pinned_attempt(state, &this.poisoned, cx)
         })
         .await;
-        let stored = this.value.write_mut(value);
+        let stored = this.value.init_mut(value);
         this.once.complete_mut();
         stored
     }
@@ -425,46 +428,31 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
-    // SAFETY: The initializer is not structurally pinned. We only move it from the initializer
-    // variant, which cannot contain a pinned future.
-    let initializer = match unsafe { state.as_mut().get_unchecked_mut() } {
-        State::Initializer(initializer) => Some(
-            initializer
-                .take()
-                .expect("LazyCell initializer missing while uninitialized"),
-        ),
-        State::Attempt(_) => None,
-        State::Complete => panic!("LazyCell state complete while value is uninitialized"),
-    };
-
-    if let Some(initializer) = initializer {
-        let poison = PoisonOnUnwind(poisoned);
-        let future = initializer();
-        mem::forget(poison);
-
-        state.set(State::Attempt(future));
+    // A panic during creation, polling, or destruction of the completed future poisons the cell.
+    let poison = PoisonOnUnwind(poisoned);
+    // SAFETY: Inspect the discriminant without borrowing the whole suspended future as shared.
+    // Only the initializer can be moved out, since the attempt is structurally pinned.
+    let slot = unsafe { state.as_mut().get_unchecked_mut() };
+    if matches!(slot, State::Initializer(_)) {
+        let State::Initializer(initializer) = mem::replace(slot, State::Empty) else {
+            unreachable!();
+        };
+        state.set(State::Attempt(initializer()));
     }
 
-    let poll = {
-        let poison = PoisonOnUnwind(poisoned);
-        // SAFETY: The state remains pinned while this future is polled, and the attempt is never
-        // moved after it is installed.
-        let attempt = match unsafe { state.as_mut().get_unchecked_mut() } {
-            State::Attempt(attempt) => attempt,
-            State::Initializer(_) => unreachable!(),
-            State::Complete => unreachable!(),
+    // SAFETY: The attempt stays pinned across polls and is dropped in place by `Pin::set`.
+    let attempt = unsafe {
+        let State::Attempt(attempt) = state.as_mut().get_unchecked_mut() else {
+            unreachable!("uninitialized LazyCell must have an active attempt");
         };
-        let poll = unsafe { Pin::new_unchecked(attempt) }.poll(cx);
-        mem::forget(poison);
-        poll
+        Pin::new_unchecked(attempt)
     };
-
-    let value = ready!(poll);
-    // A panic while dropping the completed future also poisons the cell.
-    let poison = PoisonOnUnwind(poisoned);
-    state.set(State::Complete);
+    let poll = attempt.poll(cx);
+    if poll.is_ready() {
+        state.set(State::Empty);
+    }
     mem::forget(poison);
-    Poll::Ready(value)
+    poll
 }
 
 // A default cell starts empty, so `Ready<T>` is a real attempt type: forcing the cell creates
@@ -492,7 +480,7 @@ where
     ///
     /// The future is stored as-is without being polled, boxed, or erased. Pin the returned cell
     /// before forcing it when `Fut` is not `Unpin`.
-    pub fn from_future(future: Fut) -> Self {
+    pub const fn from_future(future: Fut) -> Self {
         Self {
             value: ValueCell::empty(),
             state: UnsafeCell::new(State::Attempt(future)),
@@ -509,7 +497,7 @@ impl<T> LazyCell<T, Pending<T>> {
     pub const fn from_value(value: T) -> Self {
         Self {
             value: ValueCell::with_value(value),
-            state: UnsafeCell::new(State::Complete),
+            state: UnsafeCell::new(State::Empty),
             once: OnceState::new(true),
             poisoned: AtomicBool::new(false),
         }

@@ -40,8 +40,13 @@ impl<T: ?Sized> RwLock<T> {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes the request and returns any permits already assigned to
-    /// it. Retrying joins the back of the queue. The future also releases its owned `Arc`.
+    /// Dropping an unpolled future leaves the lock unchanged. Dropping a pending future removes the
+    /// request and releases any reader slots or exclusive access already granted to it. In either
+    /// case, the future releases its owned [`Arc`]. Retrying joins the back of the queue.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this method while holding any read or write guard for the same lock deadlocks.
     pub async fn write_owned(self: Arc<Self>) -> OwnedRwLockWriteGuard<T> {
         let access = WriteAccess::acquire(self).await;
         OwnedRwLockWriteGuard { access }
@@ -49,16 +54,18 @@ impl<T: ?Sized> RwLock<T> {
 
     /// Returns an owned write guard immediately, or `None` when exclusive access is unavailable.
     ///
-    /// This consumes the passed `Arc` even when acquisition fails.
-    pub fn try_write_owned(self: Arc<Self>) -> Option<OwnedRwLockWriteGuard<T>> {
-        let access = WriteAccess::try_acquire(self)?;
-        Some(OwnedRwLockWriteGuard { access })
+    /// Only a successful acquisition clones this `Arc`.
+    pub fn try_write_owned(self: &Arc<Self>) -> Option<OwnedRwLockWriteGuard<T>> {
+        Some(OwnedRwLockWriteGuard {
+            access: WriteAccess::try_acquire_owned(self)?,
+        })
     }
 }
 
 /// Exclusive access to a locked value kept alive by an `Arc`.
 ///
-/// Created by [`RwLock::write_owned`]. Dropping the guard releases its access.
+/// Created by [`RwLock::write_owned`] and [`RwLock::try_write_owned`]. Dropping the guard
+/// releases its access.
 #[must_use = "dropping the guard releases its write access immediately"]
 pub struct OwnedRwLockWriteGuard<T: ?Sized> {
     access: WriteAccess<Arc<RwLock<T>>>,

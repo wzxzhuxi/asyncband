@@ -22,6 +22,11 @@
 //! zero is reached, all current and future waits complete immediately; a latch cannot be reset or
 //! reused for another countdown.
 //!
+//! When [`Latch::arrive`] or [`Latch::count_down`] brings the count to zero, that transition
+//! synchronizes with subsequent returns from [`Latch::wait`] and [`Latch::wait_owned`] and with
+//! [`Latch::try_wait`] returning `Ok(())`. Writes before the transition happen-before those
+//! returns.
+//!
 //! # Examples
 //!
 //! ```
@@ -48,6 +53,7 @@
 //! # }
 //! ```
 
+use std::fmt;
 use std::mem;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -67,22 +73,22 @@ mod tests;
 /// A one-shot countdown that can wake any number of waiting tasks.
 ///
 /// See the [module level documentation](self) for more.
-#[derive(Debug)]
 pub struct Latch {
     state: AtomicU32,
     waiters: Mutex<WakerSet>,
 }
 
+impl fmt::Debug for Latch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Latch")
+            .field("count", &self.count())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Latch {
-    /// Creates a new latch initialized with the given count.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use asyncband::latch::Latch;
-    ///
-    /// let latch = Latch::new(3);
-    /// ```
+    /// Creates a new latch initialized with the given count. Passing `0` creates an
+    /// already-complete latch.
     pub const fn new(count: u32) -> Self {
         Self {
             state: AtomicU32::new(count),
@@ -301,7 +307,7 @@ impl<L: Deref<Target = Latch> + Unpin> Future for LatchWait<L> {
 
 impl<L: Deref<Target = Latch>> Drop for LatchWait<L> {
     fn drop(&mut self) {
-        if self.token.is_some() {
+        if self.token.is_some() && self.latch.count() != 0 {
             self.latch.unregister_waiter(&mut self.token);
         }
     }

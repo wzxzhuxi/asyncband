@@ -17,7 +17,7 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# Apache Asyncband™ (Incubating)
+# Apache Asyncband™
 
 [![Crates.io][crates-badge]][crates-url]
 [![Documentation][docs-badge]][docs-url]
@@ -34,14 +34,6 @@ under the License.
 [license-url]: LICENSE
 [actions-badge]: https://github.com/apache/asyncband/actions/workflows/ci.yml/badge.svg
 [actions-url]: https://github.com/apache/asyncband/actions/workflows/ci.yml
-
-> [!IMPORTANT]
->
-> Apache Asyncband (Incubating) is an effort undergoing incubation at the Apache Software Foundation (ASF), sponsored by the Apache Incubator PMC.
->
-> Please read the [DISCLAIMER](DISCLAIMER) and a full explanation of ["incubating"](https://incubator.apache.org/policy/incubation.html).
->
-> **Asyncband was formerly published as MEA.** The `mea` crate is deprecated and receives no further development. See the [migration guide](MIGRATE.md) for migration instructions and details about the rename.
 
 ## Overview
 
@@ -79,34 +71,34 @@ Use `cargo x bench` to run fixed workloads measured in milliseconds. See the [be
 
 ## API map
 
-| Area                 | API                                                                                             | Feature        | Use                                                                                                             |
-|----------------------|-------------------------------------------------------------------------------------------------|----------------|-----------------------------------------------------------------------------------------------------------------|
-| Locks and conditions | [`Mutex`](https://docs.rs/asyncband/*/asyncband/mutex/struct.Mutex.html)                        | `mutex`        | Protect shared data with asynchronous mutual exclusion.                                                         |
-|                      | [`RwLock`](https://docs.rs/asyncband/*/asyncband/rwlock/struct.RwLock.html)                     | `rwlock`       | Allow multiple readers or one writer.                                                                           |
-|                      | [`UpgradableRwLock`](https://docs.rs/asyncband/*/asyncband/rwlock/struct.UpgradableRwLock.html) | `rwlock`       | Allow multiple readers or one writer, with one upgradable reader.                                               |
-|                      | [`Condvar`](https://docs.rs/asyncband/*/asyncband/condvar/struct.Condvar.html)                  | `condvar`      | Wait for notifications while releasing a mutex.                                                                 |
-| Coordination         | [`Semaphore`](https://docs.rs/asyncband/*/asyncband/semaphore/struct.Semaphore.html)            | `semaphore`    | Limit concurrent work by acquiring permits.                                                                     |
-|                      | [`Barrier`](https://docs.rs/asyncband/*/asyncband/barrier/struct.Barrier.html)                  | `barrier`      | Synchronize a fixed number of participants at a reusable rendezvous.                                            |
-|                      | [`ManualResetEvent`](https://docs.rs/asyncband/*/asyncband/event/struct.ManualResetEvent.html)  | `event`        | Signal current and future waits until explicitly reset.                                                         |
-|                      | [`AutoResetEvent`](https://docs.rs/asyncband/*/asyncband/event/struct.AutoResetEvent.html)      | `event`        | Retain one signal and release one waiter per consumed signal.                                                   |
-|                      | [`Latch`](https://docs.rs/asyncband/*/asyncband/latch/struct.Latch.html)                        | `latch`        | Wait until a fixed one-way countdown reaches zero.                                                              |
-|                      | [`Phaser`](https://docs.rs/asyncband/*/asyncband/phaser/struct.Phaser.html)                     | `phaser`       | Coordinate repeated phases with a dynamic participant set.                                                      |
-|                      | [`WaitGroup`](https://docs.rs/asyncband/*/asyncband/waitgroup/struct.WaitGroup.html)            | `waitgroup`    | Dynamically register participants and wait until all have completed.                                            |
-|                      | [`Shutdown`](https://docs.rs/asyncband/*/asyncband/shutdown/struct.Shutdown.html)               | `shutdown`     | Request shutdown and wait until all completion guards are dropped.                                              |
-| Work coalescing      | [`Once`](https://docs.rs/asyncband/*/asyncband/once/struct.Once.html)                           | `once`         | Complete one asynchronous initialization; cancelled or panicked attempts may be retried.                        |
-|                      | [`OnceCell`](https://docs.rs/asyncband/*/asyncband/once/struct.OnceCell.html)                   | `once-cell`    | Store one value from an access-time initializer; failed, cancelled, or panicked attempts may be retried.        |
-|                      | [`LazyCell`](https://docs.rs/asyncband/*/asyncband/once/struct.LazyCell.html)                   | `lazy-cell`    | Initialize one value with a stored function and resume the same in-flight future after caller cancellation.     |
-|                      | [`OnceMap`](https://docs.rs/asyncband/*/asyncband/once/struct.OnceMap.html)                     | `once-map`     | Coalesce work per key and retain each successful value until explicitly removed.                                |
-|                      | [`Group`](https://docs.rs/asyncband/*/asyncband/singleflight/struct.Group.html)                 | `singleflight` | Coalesce overlapping work per key without retaining completed values.                                           |
-| Communication        | [`Completion`](https://docs.rs/asyncband/*/asyncband/completion/struct.Completion.html)         | `completion`   | Publish one shared result to any number of current and future observers.                                        |
-|                      | [`oneshot`](https://docs.rs/asyncband/*/asyncband/oneshot/)                                     | `oneshot`      | Send one value from one sender to one receiver.                                                                 |
-|                      | [`mpmc`](https://docs.rs/asyncband/*/asyncband/mpmc/)                                           | `mpmc`         | Distribute each value to exactly one of multiple competing receivers.                                           |
-|                      | [`mpsc`](https://docs.rs/asyncband/*/asyncband/mpsc/)                                           | `mpsc`         | Send each value from multiple producers to one receiver with bounded backpressure or an unbounded queue.        |
-|                      | [`spmc`](https://docs.rs/asyncband/*/asyncband/spmc/)                                           | `spmc`         | Distribute work from one exclusive sender to multiple competing receivers, with bounded or unbounded storage.   |
-|                      | [`broadcast`](https://docs.rs/asyncband/*/asyncband/broadcast/)                                 | `broadcast`    | Deliver every value to active receivers with bounded backpressure or unbounded retention.                       |
-|                      | [`watch`](https://docs.rs/asyncband/*/asyncband/watch/)                                         | `watch`        | Publish cloneable latest state from one or more senders; receivers independently coalesce intermediate updates. |
-| Object reuse         | [`pool`](https://docs.rs/asyncband/*/asyncband/pool/)                                           | `pool`         | Reuse objects through bounded or unbounded pool variants.                                                       |
-| Sync interop         | [`FutureExt`](https://docs.rs/asyncband/*/asyncband/blocking/trait.FutureExt.html)              | `blocking`     | Drive one runtime-agnostic future from a blocking thread.                                                       |
+| Area                 | API                                                                                             | Feature        | Use                                                                                                           |
+|----------------------|-------------------------------------------------------------------------------------------------|----------------|---------------------------------------------------------------------------------------------------------------|
+| Locks and conditions | [`Mutex`](https://docs.rs/asyncband/*/asyncband/mutex/struct.Mutex.html)                        | `mutex`        | Protect shared data with asynchronous mutual exclusion.                                                       |
+|                      | [`RwLock`](https://docs.rs/asyncband/*/asyncband/rwlock/struct.RwLock.html)                     | `rwlock`       | Allow multiple readers or one writer.                                                                         |
+|                      | [`UpgradableRwLock`](https://docs.rs/asyncband/*/asyncband/rwlock/struct.UpgradableRwLock.html) | `rwlock`       | Allow multiple readers or one writer, with one upgradable reader.                                             |
+|                      | [`Condvar`](https://docs.rs/asyncband/*/asyncband/condvar/struct.Condvar.html)                  | `condvar`      | Wait for notifications while releasing a mutex.                                                               |
+| Coordination         | [`Semaphore`](https://docs.rs/asyncband/*/asyncband/semaphore/struct.Semaphore.html)            | `semaphore`    | Limit concurrent work by acquiring permits.                                                                   |
+|                      | [`Barrier`](https://docs.rs/asyncband/*/asyncband/barrier/struct.Barrier.html)                  | `barrier`      | Synchronize a fixed number of participants at a reusable rendezvous.                                          |
+|                      | [`ManualResetEvent`](https://docs.rs/asyncband/*/asyncband/event/struct.ManualResetEvent.html)  | `event`        | Signal current and future waits until explicitly reset.                                                       |
+|                      | [`AutoResetEvent`](https://docs.rs/asyncband/*/asyncband/event/struct.AutoResetEvent.html)      | `event`        | Retain one signal and release one waiter per consumed signal.                                                 |
+|                      | [`Latch`](https://docs.rs/asyncband/*/asyncband/latch/struct.Latch.html)                        | `latch`        | Wait until a fixed one-way countdown reaches zero.                                                            |
+|                      | [`Phaser`](https://docs.rs/asyncband/*/asyncband/phaser/struct.Phaser.html)                     | `phaser`       | Coordinate repeated phases with a dynamic participant set.                                                    |
+|                      | [`WaitGroup`](https://docs.rs/asyncband/*/asyncband/waitgroup/struct.WaitGroup.html)            | `waitgroup`    | Dynamically register participants and wait until all have completed.                                          |
+|                      | [`Shutdown`](https://docs.rs/asyncband/*/asyncband/shutdown/struct.Shutdown.html)               | `shutdown`     | Request shutdown and wait until all completion guards are dropped.                                            |
+| Work coalescing      | [`Once`](https://docs.rs/asyncband/*/asyncband/once/struct.Once.html)                           | `once`         | Complete one asynchronous initialization; cancelled or panicked attempts may be retried.                      |
+|                      | [`OnceCell`](https://docs.rs/asyncband/*/asyncband/once/struct.OnceCell.html)                   | `once-cell`    | Store one value from an access-time initializer; failed, cancelled, or panicked attempts may be retried.      |
+|                      | [`LazyCell`](https://docs.rs/asyncband/*/asyncband/once/struct.LazyCell.html)                   | `lazy-cell`    | Initialize one value with a stored function and resume the same in-flight future after caller cancellation.   |
+|                      | [`OnceMap`](https://docs.rs/asyncband/*/asyncband/once/struct.OnceMap.html)                     | `once-map`     | Coalesce work per key and retain each successful value until explicitly removed.                              |
+|                      | [`Group`](https://docs.rs/asyncband/*/asyncband/singleflight/struct.Group.html)                 | `singleflight` | Coalesce overlapping work per key without retaining completed values.                                         |
+| Communication        | [`Completion`](https://docs.rs/asyncband/*/asyncband/completion/struct.Completion.html)         | `completion`   | Publish one shared result to any number of current and future observers.                                      |
+|                      | [`oneshot`](https://docs.rs/asyncband/*/asyncband/oneshot/)                                     | `oneshot`      | Send one value from one sender to one receiver.                                                               |
+|                      | [`mpmc`](https://docs.rs/asyncband/*/asyncband/mpmc/)                                           | `mpmc`         | Distribute each value to exactly one of multiple competing receivers.                                         |
+|                      | [`mpsc`](https://docs.rs/asyncband/*/asyncband/mpsc/)                                           | `mpsc`         | Send each value from multiple producers to one receiver with bounded backpressure or an unbounded queue.      |
+|                      | [`spmc`](https://docs.rs/asyncband/*/asyncband/spmc/)                                           | `spmc`         | Distribute work from one exclusive sender to multiple competing receivers, with bounded or unbounded storage. |
+|                      | [`broadcast`](https://docs.rs/asyncband/*/asyncband/broadcast/)                                 | `broadcast`    | Deliver every value to active receivers with bounded backpressure or unbounded retention.                     |
+|                      | [`watch`](https://docs.rs/asyncband/*/asyncband/watch/)                                         | `watch`        | Publish the latest state from one or more senders; receivers independently coalesce intermediate updates.     |
+| Object reuse         | [`pool`](https://docs.rs/asyncband/*/asyncband/pool/)                                           | `pool`         | Reuse objects through bounded or unbounded pool variants.                                                     |
+| Sync interop         | [`FutureExt`](https://docs.rs/asyncband/*/asyncband/blocking/trait.FutureExt.html)              | `blocking`     | Drive one runtime-agnostic future from a blocking thread.                                                     |
 
 ## Synchronous interoperability
 
@@ -163,7 +155,7 @@ Report suspected vulnerabilities privately to [security@apache.org](mailto:secur
 
 ## Branding
 
-The first and most prominent mentions must use the full form: **Apache Asyncband™** (and **Apache Asyncband™ (Incubating)** while undergoing incubation) for any individual usage (webpage, handout, slides, etc.). Depending on the context and writing style, you should use the full form of the name sufficiently often to ensure that readers clearly understand the association of both the Asyncband project and the Asyncband software product to the ASF as the parent organization.
+The first and most prominent mentions must use the full form: **Apache Asyncband™** for any individual usage (webpage, handout, slides, etc.). Depending on the context and writing style, you should use the full form of the name sufficiently often to ensure that readers clearly understand the association of both the Asyncband project and the Asyncband software product to the ASF as the parent organization.
 
 Source code is licensed under the Apache License, Version 2.0, which does not grant rights to use the project names, logos, or icons; third-party distributions or derivative works must comply with the [ASF Trademark Policy](https://www.apache.org/foundation/marks/) and use distinct branding.
 

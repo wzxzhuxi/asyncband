@@ -28,8 +28,11 @@ use crate::mpmc::queue::Shared;
 ///
 /// Sends are synchronous and values may be buffered until available memory is exhausted.
 ///
-/// Sending and trying to receive never wait for capacity or new messages, but may briefly block
-/// on an internal mutex.
+/// Storage is reclaimed incrementally as values are received. A bounded amount of empty storage may
+/// be retained for reuse, independently of the queue's previous peak occupancy.
+///
+/// Sending and trying to receive never wait for capacity or new messages. No lock is held across
+/// an await point, while waking tasks, or while dropping messages.
 pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
     let shared = Arc::new(Shared::unbounded());
     (

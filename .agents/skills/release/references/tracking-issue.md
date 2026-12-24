@@ -57,32 +57,31 @@ Set `RUNBOOK_COMMIT` to the full SHA of the upstream commit containing the runbo
 - **Compose run and attempt / package-check run:** pending
 - **ATR candidate URL / revision:** pending
 - **Source SHA-512:** pending
-- **Tag signer / source signer fingerprints and provenance:** pending
+- **SBOM SHA-512:** pending
+- **Tag signer / archive and SBOM signer fingerprints and provenance:** pending
 
 Checklist:
 
 - [ ] Push the signed RC tag at the frozen commit; confirm both release workflows and ATR upload.
-- [ ] Download and verify the ATR revision: signatures, checksum, source contents against the RC commit, independent archive rebuild for automated signing, build, and packaging.
+- [ ] Verify both signatures and checksums on the downloaded ATR revision. Check source contents against the RC commit, the Cargo dependency SBOM, the build, and packaging.
+- [ ] Independently reproduce the archive and SBOM on trusted hardware and record both matching SHA-512 digests.
 - [ ] Complete the license review of the actual source archive and Cargo distribution; address ATR findings.
 
 ## Vote and publish
 
 - **ATR vote page:** pending
-- **PPMC vote thread:** pending
-- **PPMC result:** pending
-- **IPMC vote thread:** pending
-- **IPMC result:** pending
+- **PMC vote thread:** pending
+- **PMC result:** pending
 - **Announcement:** pending
 
 Checklist:
 
-- [ ] Start the PPMC vote in ATR; record the vote link and closing time.
-- [ ] After the required duration and votes, resolve PPMC as Passed in ATR; record its result and the automatically started IPMC vote, and ensure that thread includes the PPMC tally link and any carried IPMC votes.
-- [ ] After the required duration and binding votes, resolve IPMC as Passed in ATR; record its result.
+- [ ] Start the PMC vote in ATR; record the vote link and closing time.
+- [ ] After the required duration and binding votes, resolve the PMC vote as Passed in ATR; record its result.
 - [ ] Confirm ATR publishes the voted revision to ASF distribution; record the SVN revision and download URL.
 - [ ] Push the signed final tag at the approved commit and approve/verify crates.io publication.
-- [ ] Verify ASF downloads and signatures, crates.io, and docs.rs.
-- [ ] Update the website Downloads and landing pages to this release (following `apache/asyncband-site` `AGENTS.md`) and confirm they are live.
+- [ ] Verify the published archive, SBOM, signatures, and checksums against the voted revision. Check crates.io and docs.rs.
+- [ ] Update the website Downloads and landing pages to this release (following `apache/asyncband-site` `AGENTS.md`). Confirm the live Downloads page links to the SBOM, its signature, and its checksum alongside the archive.
 - [ ] Send the announcement through ATR and record its archive link.
 - [ ] Merge the publication-date changelog PR and confirm superseded-release archival as applicable.
 - [ ] Close this issue after the preceding required items are complete.

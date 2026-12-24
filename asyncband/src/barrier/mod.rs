@@ -64,6 +64,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use crate::internal::mutex::Mutex;
+use crate::internal::waker_batch::WakerBatch;
 use crate::internal::wakerset::WakerSet;
 use crate::internal::wakerset::WakerToken;
 
@@ -73,10 +74,23 @@ mod tests;
 /// A reusable rendezvous point that releases tasks in fixed-size generations.
 ///
 /// See the [module level documentation](self) for more.
-#[derive(Debug)]
 pub struct Barrier {
     n: u32,
     state: Mutex<BarrierState>,
+}
+
+impl fmt::Debug for Barrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (arrived, generation) = {
+            let state = self.state.lock();
+            (state.arrived, state.generation)
+        };
+        f.debug_struct("Barrier")
+            .field("n", &self.n)
+            .field("arrived", &arrived)
+            .field("generation", &generation)
+            .finish_non_exhaustive()
+    }
 }
 
 struct BarrierState {
@@ -86,15 +100,6 @@ struct BarrierState {
     // keeps an old waiter from matching again unless it survives a full 2^64-generation cycle.
     generation: u64,
     waiters: WakerSet,
-}
-
-impl fmt::Debug for BarrierState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BarrierState")
-            .field("arrived", &self.arrived)
-            .field("generation", &self.generation)
-            .finish_non_exhaustive()
-    }
 }
 
 /// The result of participating in one [`Barrier`] generation.
@@ -126,8 +131,7 @@ impl BarrierWaitResult {
     /// assert!(barrier.wait().await.is_leader());
     /// # }
     /// ```
-    #[must_use]
-    pub fn is_leader(&self) -> bool {
+    pub const fn is_leader(&self) -> bool {
         self.0
     }
 }
@@ -137,14 +141,6 @@ impl Barrier {
     ///
     /// Each generation completes when `n` calls to [`wait`](Self::wait) have arrived. Passing zero
     /// selects the same immediately completing behavior as passing one.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use asyncband::barrier::Barrier;
-    ///
-    /// let barrier = Barrier::new(3);
-    /// ```
     pub const fn new(n: u32) -> Self {
         // Normalize an empty group to one participant so every wait completes its own generation.
         let n = if n > 0 { n } else { 1 };
@@ -163,12 +159,7 @@ impl Barrier {
     /// arrived.
     ///
     /// The final participant to arrive completes the generation, wakes the waiting participants,
-    /// and is designated as that generation's leader.
-    ///
-    /// # Returns
-    ///
-    /// Returns a [`BarrierWaitResult`] identifying whether this call completed the generation
-    /// and was selected as its leader.
+    /// and receives the only [`BarrierWaitResult`] marked as leader.
     ///
     /// # Cancellation
     ///
@@ -238,7 +229,13 @@ impl Future for BarrierWait<'_> {
         if state.arrived == this.barrier.n {
             state.arrived = 0;
             state.generation = state.generation.wrapping_add(1);
-            let mut wakers = state.waiters.take_all();
+            if state.waiters.is_empty() {
+                drop(state);
+                return Poll::Ready(BarrierWaitResult(true));
+            }
+
+            let mut wakers = WakerBatch::new();
+            state.waiters.drain_into(&mut wakers);
             drop(state);
             wakers.wake_all();
             return Poll::Ready(BarrierWaitResult(true));

@@ -19,15 +19,16 @@ use std::any::type_name;
 use std::error::Error;
 use std::fmt;
 
-/// An error returned when sending on a watch channel without any receivers.
+/// The error returned by [`Sender::send`](crate::watch::Sender::send) when no receivers remain.
 ///
-/// The value that could not be sent can be retrieved with [`SendError::into_inner`].
-#[derive(Clone, PartialEq, Eq)]
+/// Borrow the unsent value with [`SendError::as_inner`] or recover it with
+/// [`SendError::into_inner`].
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SendError<T>(T);
 
 impl<T> SendError<T> {
     /// Returns a reference to the value that could not be sent.
-    pub fn as_inner(&self) -> &T {
+    pub const fn as_inner(&self) -> &T {
         &self.0
     }
 

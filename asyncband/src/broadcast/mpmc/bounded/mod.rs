@@ -15,94 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! A capacity-limited fan-out channel with multiple senders and receivers.
-//!
-//! Publishing delivers every accepted value to every receiver subscribed at that moment. Older
-//! values are never overwritten to make room, so receiving never reports lag; once retained
-//! messages and held [`Permit`]s reach `capacity`, producers wait for a slot to free.
-//!
-//! # Capacity
-//!
-//! Capacity counts the *shared* backlog — the messages retained because the slowest active
-//! receiver has not read them yet — not messages per receiver. Adding receivers therefore does not
-//! consume capacity; falling behind does.
-//!
-//! Because the backlog is shared, a single receiver that stops draining stalls **every** producer
-//! on the channel, however many other receivers are keeping up. That is what "the slowest
-//! subscription exerts backpressure" means, and it is the trade a lossless bounded broadcast
-//! makes. Drop a receiver that will not drain, and its backlog is released immediately.
-//!
-//! If no receivers are active the channel retains nothing, so [`BoundedSender::send`] and
-//! [`BoundedSender::try_send`] discard immediately without waiting, while
-//! [`BoundedSender::reserve`] and [`BoundedSender::try_reserve`] still cap held [`Permit`]s at
-//! `capacity`.
-//!
-//! Receiving a value releases the subscription's claim before returning that value; processing
-//! it afterward does not hold capacity. The capacity limit counts retained messages and held
-//! [`Permit`]s; it excludes values held by pending `send` futures and values already handed to
-//! application code.
-//!
-//! # Receivers
-//!
-//! Each receiver has an independent cursor. Use [`BoundedSender::subscribe`] or
-//! [`BoundedReceiver::resubscribe`] to create a receiver that starts at the current tail. A new
-//! subscription never sees messages published before it existed.
-//!
-//! # Fairness
-//!
-//! Waiting producers are woken as capacity frees, but capacity is not reserved for them: a
-//! producer calling [`BoundedSender::try_send`] or [`BoundedSender::try_reserve`] can take a slot
-//! that a woken producer was about to use, and that producer then waits again. Publication itself
-//! is one indivisible step, so cancelling a `send` future or dropping a [`Permit`] can never leave
-//! a gap in the committed order.
-//!
-//! # Examples
-//!
-//! Basic usage:
-//!
-//! ```
-//! use asyncband::broadcast::mpmc;
-//!
-//! # #[tokio::main]
-//! # async fn main() {
-//! let (publisher, mut audit) = mpmc::bounded(4);
-//! let mut metrics = publisher.subscribe();
-//!
-//! publisher.send("started").await;
-//! publisher.send("finished").await;
-//!
-//! assert_eq!(*audit.recv().await.unwrap(), "started");
-//! assert_eq!(*audit.recv().await.unwrap(), "finished");
-//! assert_eq!(*metrics.recv().await.unwrap(), "started");
-//! assert_eq!(*metrics.recv().await.unwrap(), "finished");
-//! # }
-//! ```
-//!
-//! The slowest receiver holds the capacity:
-//!
-//! ```
-//! use asyncband::broadcast::mpmc;
-//! use asyncband::broadcast::mpmc::TrySendError;
-//!
-//! let (tx, mut rx1) = mpmc::bounded(2);
-//! let rx2 = tx.subscribe();
-//!
-//! tx.try_send(1).unwrap();
-//! tx.try_send(2).unwrap();
-//! assert_eq!(tx.try_send(3), Err(TrySendError::Full(3)));
-//!
-//! // `rx1` draining is not enough: `rx2` has read neither message, so both stay retained.
-//! assert_eq!(*rx1.try_recv().unwrap(), 1);
-//! assert_eq!(tx.retained_message_count(), 2);
-//! assert_eq!(tx.try_send(3), Err(TrySendError::Full(3)));
-//!
-//! // Dropping the lagging receiver releases the backlog only it was holding. `rx1` has still not
-//! // read the second message, so that one stays.
-//! drop(rx2);
-//! assert_eq!(tx.retained_message_count(), 1);
-//! tx.try_send(3).unwrap();
-//! ```
-
 use std::fmt;
 use std::future::Future;
 use std::future::poll_fn;
@@ -144,6 +56,11 @@ mod tests;
 /// [`BoundedSender::try_reserve`] enforce the same `capacity` limit even when no receivers are
 /// active, waiting or returning [`TrySendError::Full`] until a slot is freed.
 ///
+/// Waiting producers are woken as capacity frees without reserving a slot for them, so a
+/// concurrent [`BoundedSender::try_send`] or [`BoundedSender::try_reserve`] can claim freed
+/// capacity first. Publication is indivisible: cancelling a `send` future or dropping a
+/// [`Permit`] never leaves a gap in the committed order.
+///
 /// # Panics
 ///
 /// Panics if `capacity` is zero.
@@ -152,10 +69,22 @@ mod tests;
 ///
 /// ```
 /// use asyncband::broadcast::mpmc;
+/// use asyncband::broadcast::mpmc::TrySendError;
 ///
-/// let (tx, mut rx) = mpmc::bounded(1);
-/// tx.try_send(10).unwrap();
-/// assert_eq!(*rx.try_recv().unwrap(), 10);
+/// let (tx, mut fast) = mpmc::bounded(2);
+/// let slow = tx.subscribe();
+/// tx.try_send(1).unwrap();
+/// tx.try_send(2).unwrap();
+///
+/// // Both messages are still unread by `slow`.
+/// assert_eq!(*fast.try_recv().unwrap(), 1);
+/// assert_eq!(tx.retained_message_count(), 2);
+/// assert_eq!(tx.try_send(3), Err(TrySendError::Full(3)));
+///
+/// // Dropping `slow` frees the first slot. `fast` still needs the second message.
+/// drop(slow);
+/// assert_eq!(tx.retained_message_count(), 1);
+/// tx.try_send(3).unwrap();
 /// ```
 #[track_caller]
 pub fn bounded<T>(capacity: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
@@ -725,9 +654,9 @@ impl<T> Drop for BoundedReceiver<T> {
 }
 
 impl<T> BoundedReceiver<T> {
-    /// Waits for this receiver's next value and returns the channel's shared `Arc<T>`.
+    /// Waits for this receiver's next value and returns the channel's shared [`Arc`]`<T>`.
     ///
-    /// Receiving never clones `T`. The `Arc` outlives the message's stay in the backlog: a
+    /// Receiving never clones `T`. The [`Arc`] outlives the message's stay in the backlog: a
     /// caller that keeps it keeps the payload alive but holds no capacity. Use
     /// [`recv_cloned`](BoundedReceiver::recv_cloned) to take an owned value instead.
     ///
@@ -760,8 +689,9 @@ impl<T> BoundedReceiver<T> {
     /// Waits for this receiver's next value and returns it as an owned `T`.
     ///
     /// The payload is moved out of the channel without cloning when this read reclaims the message
-    /// and nothing else still refers to it, such as an `Arc` kept from a shared receive or another
-    /// receiver's clone still in progress. Otherwise it is cloned with the channel unlocked.
+    /// and nothing else still refers to it, such as an [`Arc`] kept from a shared receive or
+    /// another receiver's clone still in progress. Otherwise it is cloned with the channel
+    /// unlocked.
     ///
     /// # Errors
     ///
@@ -799,9 +729,9 @@ impl<T> BoundedReceiver<T> {
     }
 
     /// Attempts to take this receiver's next value without waiting, as the channel's shared
-    /// `Arc<T>`.
+    /// [`Arc`]`<T>`.
     ///
-    /// See [`recv`](BoundedReceiver::recv) for what keeping the `Arc` means, and
+    /// See [`recv`](BoundedReceiver::recv) for what keeping the [`Arc`] means, and
     /// [`try_recv_cloned`](BoundedReceiver::try_recv_cloned) to take an owned value instead.
     ///
     /// # Errors
@@ -1095,13 +1025,22 @@ impl<T> Permit<'_, T> {
         } else {
             None
         };
-        let receiver_wakers = (!inner.waiters.is_empty()).then(|| inner.waiters.take_all());
-        drop(inner);
-        if let Some(waker) = sender_waker {
-            waker.wake();
-        }
-        if let Some(mut wakers) = receiver_wakers {
+        // A forgotten receive can leave a registration after the last subscriber drops.
+        // Build and wake the batch in place only when needed. Moving it across branches
+        // can copy the entire inline array even for a single waiter.
+        if !inner.waiters.is_empty() {
+            let mut wakers = WakerBatch::new();
+            inner.waiters.drain_into(&mut wakers);
+            drop(inner);
+            if let Some(waker) = sender_waker {
+                waker.wake();
+            }
             wakers.wake_all();
+        } else {
+            drop(inner);
+            if let Some(waker) = sender_waker {
+                waker.wake();
+            }
         }
         drop(unretained);
     }

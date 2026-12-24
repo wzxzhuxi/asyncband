@@ -21,20 +21,22 @@ use std::task::Waker;
 #[cfg(any(
     feature = "barrier",
     feature = "broadcast",
-    feature = "event",
     feature = "completion",
+    feature = "event",
     feature = "latch",
     feature = "lazy-cell",
     feature = "mpmc",
-    feature = "spmc",
     feature = "mpsc",
     feature = "mutex",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "phaser",
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "singleflight",
+    feature = "spmc",
     feature = "waitgroup",
     feature = "watch",
 ))]
@@ -43,38 +45,59 @@ use std::task::Waker;
 #[allow(dead_code)]
 pub mod arena;
 
+#[cfg(any(feature = "mpmc", feature = "mpsc", feature = "spmc"))]
+pub mod cache_padded;
+
 #[cfg(any(feature = "once-map", feature = "singleflight"))]
 // `OnceMap` caches completed entries while `singleflight` detaches them on completion, so single-
 // feature builds leave the other primitive's table helpers unused.
 #[allow(dead_code)]
 pub mod coalesce;
 
+#[cfg(any(feature = "event", feature = "mpmc", feature = "mpsc"))]
+// Only channels drain waiting senders when the receiver side closes.
+#[allow(dead_code)]
+pub mod grant_waiter;
+
 #[cfg(any(
     feature = "barrier",
     feature = "blocking",
     feature = "broadcast",
-    feature = "event",
     feature = "completion",
+    feature = "event",
     feature = "latch",
     feature = "lazy-cell",
     feature = "mpmc",
-    feature = "spmc",
     feature = "mpsc",
     feature = "mutex",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "phaser",
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "singleflight",
+    feature = "spmc",
     feature = "waitgroup",
     feature = "watch",
 ))]
-// Some primitives use only shared access, leaving `Mutex::get_mut` unused.
+// Not every primitive uses `Mutex::try_lock` or `Mutex::get_mut`.
 #[allow(dead_code)]
 pub mod mutex;
 
-#[cfg(any(feature = "lazy-cell", feature = "once", feature = "once-cell"))]
+#[cfg(any(feature = "once-cell", feature = "once-map", feature = "singleflight"))]
+// Keyed primitives use only a subset of the shared cell operations.
+#[allow(dead_code)]
+pub mod once_cell;
+
+#[cfg(any(
+    feature = "lazy-cell",
+    feature = "once",
+    feature = "once-cell",
+    feature = "once-map",
+    feature = "singleflight",
+))]
 // `Once` does not reset or complete via `&mut self`, and `LazyCell` does not register pure
 // observers, so single-feature builds leave parts of `OnceState` unused.
 #[allow(dead_code)]
@@ -84,6 +107,16 @@ pub mod once_state;
 // Channel families use different subsets of single- and batch-wakeup helpers.
 #[allow(dead_code)]
 pub mod retry_waiter;
+
+#[cfg(any(feature = "mpmc", feature = "spmc"))]
+// Only SPMC tests for a full ring using the cursor opposite the producer.
+#[allow(dead_code)]
+pub mod ring;
+
+#[cfg(any(feature = "mpmc", feature = "mpsc", feature = "spmc"))]
+// MPSC shares only the segment sizing, and only SPMC counts queued values.
+#[allow(dead_code)]
+pub mod segmented_queue;
 
 #[cfg(any(
     feature = "mutex",
@@ -96,7 +129,12 @@ pub mod retry_waiter;
 #[allow(dead_code)]
 pub mod semaphore;
 
-#[cfg(any(feature = "lazy-cell", feature = "once-cell"))]
+#[cfg(any(
+    feature = "lazy-cell",
+    feature = "once-cell",
+    feature = "once-map",
+    feature = "singleflight",
+))]
 // `LazyCell` and `OnceCell` use different subsets of `ValueCell`, so single-feature builds leave
 // some operations in the shared implementation unused.
 #[allow(dead_code)]
@@ -107,14 +145,16 @@ pub mod value_cell;
     feature = "event",
     feature = "lazy-cell",
     feature = "mpmc",
-    feature = "spmc",
     feature = "mpsc",
     feature = "mutex",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "singleflight",
+    feature = "spmc",
 ))]
 // The event and semaphore-backed primitives use different queue operations. A single-feature
 // build therefore leaves part of this shared API unused, while the all-feature build uses it.
@@ -129,13 +169,16 @@ pub mod waitlist;
     feature = "latch",
     feature = "lazy-cell",
     feature = "mpmc",
+    feature = "mpsc",
     feature = "mutex",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "phaser",
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "singleflight",
     feature = "spmc",
     feature = "waitgroup",
     feature = "watch",
@@ -151,9 +194,12 @@ pub mod waker_batch;
     feature = "event",
     feature = "latch",
     feature = "lazy-cell",
+    feature = "mpsc",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "phaser",
+    feature = "singleflight",
     feature = "waitgroup",
     feature = "watch",
 ))]

@@ -156,6 +156,7 @@ impl Future for Shutdown {
 /// Keeps shutdown completion pending until the guard is dropped.
 ///
 /// See the [module level documentation](self) for more.
+#[must_use = "dropping the guard releases its hold on shutdown completion"]
 #[derive(Debug, Clone)]
 pub struct ShutdownGuard {
     watch: ShutdownWatch,
@@ -189,8 +190,8 @@ impl ShutdownGuard {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes only this wait. It does not request shutdown, clear an
-    /// existing request, or drop the handle borrowed by this call.
+    /// Dropping a pending future removes only this wait. It does not request shutdown or clear an
+    /// existing request.
     pub async fn shutdown_requested(&self) {
         self.watch.shutdown_requested().await;
     }
@@ -226,8 +227,8 @@ impl ShutdownWatch {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes only this wait. It does not request shutdown, clear an
-    /// existing request, or drop the handle borrowed by this call.
+    /// Dropping a pending future removes only this wait. It does not request shutdown or clear an
+    /// existing request.
     pub async fn shutdown_requested(&self) {
         self.latch.wait().await;
     }

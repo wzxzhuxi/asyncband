@@ -30,12 +30,11 @@ use crate::internal::waker_batch::WakerBatch;
 
 /// An exclusive handle to one waker slot in a [`WakerSet`].
 ///
-/// Removing the registration, calling [`WakerSet::take_all`], or replacing the set invalidates it.
-#[derive(Debug)]
+/// Removing the registration, calling [`WakerSet::drain_into`], or replacing the set invalidates
+/// this token.
 pub struct WakerToken(SlotId);
 
 /// Cancellable waker storage without an implicit lifecycle or generation.
-#[derive(Debug)]
 pub struct WakerSet {
     wakers: Arena<Waker>,
 }
@@ -70,16 +69,6 @@ impl WakerSet {
         if !self.wakers.is_empty() {
             self.wakers.drain().for_each(|waker| batch.push(waker));
         }
-    }
-
-    /// Collects registered wakers into an owned batch, retaining slot capacity for reuse.
-    ///
-    /// Moves each waker into the batch; up to [`WakerBatch::STACK_SIZE`] fit without allocating.
-    #[inline]
-    pub fn take_all(&mut self) -> WakerBatch {
-        let mut batch = WakerBatch::new();
-        self.drain_into(&mut batch);
-        batch
     }
 
     /// Consumes the set, waking every registered waker and releasing its allocation.

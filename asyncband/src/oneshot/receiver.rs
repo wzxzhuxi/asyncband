@@ -76,15 +76,11 @@ impl<T> IntoFuture for Receiver<T> {
 
     type IntoFuture = Recv<T>;
 
-    /// Converts this receiver into a future that owns the receiving endpoint.
+    /// Converts this receiver into a [`Recv`] future that owns the receiving endpoint.
     ///
-    /// The returned future is not fused and must not be polled again after returning
-    /// [`Poll::Ready`].
-    ///
-    /// # Errors
-    ///
-    /// The future reports [`RecvError::Disconnected`] if the sender drops without sending or
-    /// the message was already taken. See [`Recv`].
+    /// The future reports [`RecvError::Disconnected`] if the sender drops without sending or the
+    /// message was already taken. It is not fused. After [`Poll::Ready`], each subsequent poll
+    /// returns `Poll::Ready(Err(RecvError::Disconnected))`.
     ///
     /// # Cancellation
     ///
@@ -194,8 +190,9 @@ impl<T> Drop for Receiver<T> {
 
 /// A future that receives the channel's only message.
 ///
-/// Created by [`Receiver::into_future`], this future owns the receiving endpoint. This future is
-/// not fused and must not be polled again after returning [`Poll::Ready`].
+/// Created by [`Receiver::into_future`], this future owns the receiving endpoint.
+/// It is not fused. After [`Poll::Ready`], each subsequent poll returns
+/// `Poll::Ready(Err(RecvError::Disconnected))` without yielding the message again.
 ///
 /// # Errors
 ///
@@ -207,6 +204,7 @@ impl<T> Drop for Receiver<T> {
 /// Dropping this future disconnects the channel and discards any unread message, even if the
 /// future was never polled. To keep the operation alive when another branch wins a selection,
 /// retain the same future and select on `&mut Recv`.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Recv<T> {
     channel_ptr: NonNull<Channel<T>>,
 }
@@ -381,7 +379,7 @@ impl<T> Drop for Recv<T> {
 }
 
 /// Error returned by [`Receiver::try_recv`].
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
     /// No message is currently available, but the sender remains and may still send one.
     Empty,
@@ -406,7 +404,7 @@ impl Error for TryRecvError {}
 ///
 /// Reported when the paired [`Sender`] was dropped without sending, or when the single message
 /// was already extracted via [`Receiver::try_recv`] before awaiting.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvError {
     /// No message can become available because the sender was dropped without sending or the
     /// message has already been received.

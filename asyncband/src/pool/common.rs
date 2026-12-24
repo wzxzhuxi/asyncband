@@ -40,7 +40,7 @@ impl Default for ObjectStatus {
 
 impl ObjectStatus {
     /// Returns the instant when this object was created.
-    pub fn created(&self) -> Instant {
+    pub const fn created(&self) -> Instant {
         self.created
     }
 
@@ -48,12 +48,15 @@ impl ObjectStatus {
     ///
     /// If the object has not been returned yet, this returns its creation time. While an object is
     /// checked out, the value therefore describes the end of its previous use, if any.
-    pub fn last_used(&self) -> Instant {
-        self.last_returned.unwrap_or(self.created)
+    pub const fn last_used(&self) -> Instant {
+        match self.last_returned {
+            Some(last_returned) => last_returned,
+            None => self.created,
+        }
     }
 
     /// Returns the number of successful checkouts from the idle queue, saturating at `usize::MAX`.
-    pub fn recycle_count(&self) -> usize {
+    pub const fn recycle_count(&self) -> usize {
         self.recycle_count
     }
 
@@ -99,6 +102,10 @@ pub trait ManageObject: Send + Sync {
 
     /// Checks whether `o` can be reused for another checkout, refreshing it if needed.
     ///
+    /// The pool calls this method only when checking out an idle object. The check may inspect
+    /// local state or await I/O, such as a network ping. See [recycling diagnostics and check
+    /// timing](crate::pool#recycling-diagnostics-and-check-timing).
+    ///
     /// # Errors
     ///
     /// Returns an implementation-defined error when the object should not be reused. The pool
@@ -111,6 +118,12 @@ pub trait ManageObject: Send + Sync {
     /// are not rolled back. [`RecycleCancelledStrategy`] determines whether the object is detached
     /// or returned to the idle queue; returning it requires the object to remain valid after an
     /// interrupted check.
+    ///
+    /// # Panics
+    ///
+    /// If `is_recyclable` panics, [`RecycleCancelledStrategy`] determines whether the pool
+    /// detaches the object and calls [`on_detached`](Self::on_detached) or returns it to the
+    /// idle queue. Returning it requires the object to remain valid after an interrupted check.
     fn is_recyclable(
         &self,
         o: &mut Self::Object,
@@ -120,16 +133,25 @@ pub trait ManageObject: Send + Sync {
     /// A callback invoked when an object is detached from a live pool.
     ///
     /// This includes explicit detachment, failed or cancelled recycling, and removal through
-    /// `retain`. The callback runs without the pool's internal lock held. It is not invoked when
-    /// the pool itself is dropped or when an object can no longer reach its pool.
+    /// [`bounded::Pool::retain`](crate::pool::bounded::Pool::retain) or
+    /// [`unbounded::Pool::retain`](crate::pool::unbounded::Pool::retain). The callback runs
+    /// without the pool's internal lock held. It is not invoked when the pool itself is dropped
+    /// or when an object can no longer reach its pool.
     ///
     /// If this instance does not hold any references to the object, the default implementation can
     /// be used, which does nothing.
+    ///
+    /// # Deadlocks
+    ///
+    /// When `on_detached` runs during [`bounded::Pool::get`](crate::pool::bounded::Pool::get) or
+    /// [`bounded::Object::detach`](crate::pool::bounded::Object::detach), the checkout holds its
+    /// capacity slot until `on_detached` returns. The callback must not reenter
+    /// `bounded::Pool::get` on the same pool when no spare capacity is available.
     fn on_detached(&self, _o: &mut Self::Object) {}
 }
 
 /// Strategy for dequeuing objects from the object pool.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum QueueStrategy {
     /// First in first out.
     ///
@@ -144,9 +166,9 @@ pub enum QueueStrategy {
 
 /// Strategy to apply when object recycling is cancelled.
 ///
-/// This enum controls the behavior when the recycling process (specifically the
-/// [`ManageObject::is_recyclable`] check) is cancelled; for example, when the
-/// `get()` future is dropped.
+/// This strategy applies when a [`ManageObject::is_recyclable`] check is interrupted, including
+/// when the caller drops a pending [`bounded::Pool::get`](crate::pool::bounded::Pool::get) or
+/// [`unbounded::Pool::get`](crate::pool::unbounded::Pool::get) future.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum RecycleCancelledStrategy {
     /// Detach the object from the pool.

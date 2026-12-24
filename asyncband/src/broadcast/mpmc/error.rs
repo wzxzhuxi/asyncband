@@ -27,7 +27,7 @@ use std::fmt;
 ///
 /// [`BoundedSender::try_send`]: crate::broadcast::mpmc::BoundedSender::try_send
 /// [`BoundedSender::try_reserve`]: crate::broadcast::mpmc::BoundedSender::try_reserve
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TrySendError<T> {
     /// The channel is at capacity because retained messages and held
     /// [`Permit`](crate::broadcast::mpmc::Permit)s occupy every slot.
@@ -36,7 +36,7 @@ pub enum TrySendError<T> {
 
 impl<T> TrySendError<T> {
     /// Returns a reference to the message that failed to be sent.
-    pub fn as_inner(&self) -> &T {
+    pub const fn as_inner(&self) -> &T {
         match self {
             TrySendError::Full(msg) => msg,
         }
@@ -69,8 +69,9 @@ impl<T> fmt::Debug for TrySendError<T> {
 
 impl<T> Error for TrySendError<T> {}
 
-/// Error returned by `recv`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Returned by [`BoundedReceiver::recv`](crate::broadcast::mpmc::BoundedReceiver::recv)
+/// and [`UnboundedReceiver::recv`](crate::broadcast::mpmc::UnboundedReceiver::recv).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvError {
     /// All senders have been dropped, and this receiver has no remaining messages.
     Disconnected,
@@ -84,8 +85,9 @@ impl fmt::Display for RecvError {
 
 impl Error for RecvError {}
 
-/// Error returned by `try_recv`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Returned by [`BoundedReceiver::try_recv`](crate::broadcast::mpmc::BoundedReceiver::try_recv)
+/// and [`UnboundedReceiver::try_recv`](crate::broadcast::mpmc::UnboundedReceiver::try_recv).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
     /// No message is currently available, but at least one sender remains.
     Empty,
