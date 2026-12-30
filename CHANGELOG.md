@@ -38,6 +38,7 @@ All significant changes to this project will be documented in this file.
 ### Performance improvements
 
 * Shrink the futures returned by `pool::bounded::Pool::get` and `pool::unbounded::Pool::get`, especially for large pooled objects.
+* Speed up `broadcast::mpmc::bounded::BoundedSender::send` when it waits for capacity, including blocked-producer handoffs, and avoid boxing the payload until the send can proceed.
 
 ### Bug fixes
 
