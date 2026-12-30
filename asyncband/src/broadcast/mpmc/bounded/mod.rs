@@ -349,51 +349,49 @@ impl<T> BoundedSender<T> {
     /// # }
     /// ```
     pub async fn send(&self, value: T) {
-        let value = match self.try_send(value) {
-            Ok(()) => return,
-            Err(TrySendError::Full(value)) => value,
-        };
-
         struct SendState<'a, T> {
             // Declared first so dropping a pending send releases its waiter and wakes any follower
             // before running `value`'s destructor.
             wait: SendWait<'a, T>,
-            // Boxed once, out of the critical section, and reused by every retry.
-            value: Option<Arc<T>>,
+            // Reused by every retry; only converted to `Arc` when publication can proceed.
+            value: Option<T>,
         }
 
         impl<T> SendState<'_, T> {
             fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-                let unretained;
-                let retired_waiter;
-                let mut wakers = WakerBatch::new();
-                {
-                    let mut inner = self.wait.shared.inner.lock();
-                    if inner.log.has_receivers() && !inner.has_capacity(self.wait.shared.capacity) {
-                        let retired_waker = inner
-                            .send_waiters
-                            .waiters
-                            .register(&mut self.wait.waiter, cx.waker());
-                        drop(inner);
-                        drop(retired_waker);
-                        return Poll::Pending;
-                    }
-                    assert!(
-                        self.value.is_some(),
-                        "bounded broadcast send polled after completion"
-                    );
-                    // Retire the waiter only after `publish` succeeds so an overflow unwind leaves
-                    // `self.wait` intact to forward its notification outside the lock.
-                    inner.log.publish(&mut self.value, |msg| msg);
-                    unretained = self.value.take();
-                    retired_waiter = self
-                        .wait
-                        .waiter
-                        .take()
-                        .map(|id| inner.send_waiters.waiters.remove(id));
-                    inner.waiters.drain_into(&mut wakers);
+                let mut inner = self.wait.shared.inner.lock();
+                if inner.log.has_receivers() && !inner.has_capacity(self.wait.shared.capacity) {
+                    let retired_waker = inner
+                        .send_waiters
+                        .waiters
+                        .register(&mut self.wait.waiter, cx.waker());
+                    drop(inner);
+                    drop(retired_waker);
+                    return Poll::Pending;
                 }
-                wakers.wake_all();
+                assert!(
+                    self.value.is_some(),
+                    "bounded broadcast send polled after completion"
+                );
+                // Retire the waiter only after `publish` succeeds so an overflow unwind leaves
+                // `self.wait` intact to forward its notification outside the lock.
+                inner.log.publish(&mut self.value, Arc::new);
+                let unretained = self.value.take();
+                let retired_waiter = self
+                    .wait
+                    .waiter
+                    .take()
+                    .map(|id| inner.send_waiters.waiters.remove(id));
+                if !inner.waiters.is_empty() {
+                    let mut wakers = WakerBatch::new();
+                    inner.waiters.drain_into(&mut wakers);
+                    drop(inner);
+                    wakers.wake_all();
+                    drop(retired_waiter);
+                    drop(unretained);
+                    return Poll::Ready(());
+                }
+                drop(inner);
                 drop(retired_waiter);
                 drop(unretained);
                 Poll::Ready(())
@@ -405,7 +403,7 @@ impl<T> BoundedSender<T> {
                 shared: &self.shared,
                 waiter: None,
             },
-            value: Some(Arc::new(value)),
+            value: Some(value),
         };
         poll_fn(|cx| send.poll_send(cx)).await
     }
