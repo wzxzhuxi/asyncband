@@ -22,8 +22,7 @@ use std::sync::Arc;
 use crate::mpmc::RecvError;
 use crate::mpmc::SendError;
 use crate::mpmc::TryRecvError;
-use crate::mpmc::TrySendError;
-use crate::mpmc::queue::Shared;
+use crate::mpmc::unbounded_queue::Shared;
 
 /// Creates an unbounded multi-producer, multi-consumer queue.
 ///
@@ -81,11 +80,7 @@ impl<T> UnboundedSender<T> {
     ///
     /// Returns [`SendError`] containing the unsent value if all receivers have been dropped.
     pub fn send(&self, value: T) -> Result<(), SendError<T>> {
-        match self.shared.try_send(value) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Disconnected(value)) => Err(SendError::new(value)),
-            Err(TrySendError::Full(_)) => unreachable!("unbounded queue cannot be full"),
-        }
+        self.shared.send(value)
     }
 
     /// Returns `true` if every receiver has been dropped.

@@ -19,7 +19,6 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::future::poll_fn;
 use std::mem;
-use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -46,9 +45,8 @@ pub struct Shared<T> {
 /// outside the lock, because they may reenter the queue.
 struct State<T> {
     values: SegmentedQueue<T>,
-    // None is an unbounded queue. In a bounded queue, each slot belongs to available,
-    // a queued value, a Permit, or a detached waiter with a grant.
-    available: Option<usize>,
+    /// Each slot belongs to available, a queued value, a Permit, or a detached waiter with a grant.
+    available: usize,
     senders: usize,
     receivers: usize,
     recv_waiters: WaitList<RetryWaiter>,
@@ -58,19 +56,17 @@ struct State<T> {
 
 impl<T> State<T> {
     fn has_capacity(&self) -> bool {
-        self.available.is_none_or(|available| available != 0)
+        self.available != 0
     }
 
     fn acquire(&mut self) -> Result<(), TrySendError<()>> {
         if self.receivers == 0 {
             return Err(TrySendError::Disconnected(()));
         }
-        if !self.has_capacity() {
+        if self.available == 0 {
             return Err(TrySendError::Full(()));
         }
-        if let Some(available) = &mut self.available {
-            *available -= 1;
-        }
+        self.available -= 1;
         Ok(())
     }
 
@@ -78,13 +74,10 @@ impl<T> State<T> {
         if self.receivers == 0 {
             return None;
         }
-        let Some(available) = &mut self.available else {
-            return None;
-        };
         if let Some(waker) = self.send_waiters.grant_one() {
             return Some(waker);
         }
-        *available += 1;
+        self.available += 1;
         None
     }
 
@@ -113,14 +106,6 @@ impl<T> State<T> {
 
 impl<T> Shared<T> {
     pub fn bounded(capacity: usize) -> Self {
-        Self::new(Some(capacity))
-    }
-
-    pub fn unbounded() -> Self {
-        Self::new(None)
-    }
-
-    fn new(capacity: Option<usize>) -> Self {
         Self {
             state: Mutex::new(State {
                 values: SegmentedQueue::new(),
@@ -180,13 +165,6 @@ impl<T> Shared<T> {
             disconnect_waiters.wake_all();
         }
         drop(discarded);
-    }
-
-    pub fn disconnected(&self) -> Disconnected<'_, T> {
-        Disconnected {
-            shared: self,
-            token: None,
-        }
     }
 
     pub fn poll_disconnected(
@@ -320,9 +298,7 @@ impl<T> Reserve<'_, T> {
         }
         if self.waiter.is_none() && state.has_capacity() {
             // This reservation has not queued yet and can claim unassigned capacity immediately.
-            if let Some(available) = &mut state.available {
-                *available -= 1;
-            }
+            state.available -= 1;
             return Poll::Ready(Ok(()));
         }
         // Otherwise, wait for a slot or refresh the waker of the queued reservation.
@@ -423,25 +399,3 @@ impl<T> Drop for Recv<'_, T> {
     }
 }
 
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct Disconnected<'a, T> {
-    shared: &'a Shared<T>,
-    token: Option<WakerToken>,
-}
-
-impl<T> Future for Disconnected<'_, T> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = self.get_mut();
-        this.shared.poll_disconnected(&mut this.token, cx)
-    }
-}
-
-impl<T> Drop for Disconnected<'_, T> {
-    fn drop(&mut self) {
-        if let Some(token) = self.token.take() {
-            self.shared.cancel_disconnect_waiter(token);
-        }
-    }
-}
