@@ -45,7 +45,8 @@ pub struct Shared<T> {
 /// outside the lock, because they may reenter the queue.
 struct State<T> {
     values: SegmentedQueue<T>,
-    /// Each slot belongs to available, a queued value, a Permit, or a detached waiter with a grant.
+    /// Each slot belongs to available, a queued value, a Permit, or a detached waiter with a
+    /// grant.
     available: usize,
     senders: usize,
     receivers: usize,
@@ -233,6 +234,63 @@ impl<T> Shared<T> {
         self.state.lock().acquire()
     }
 
+    pub(crate) fn poll_send(
+        &self,
+        value: &mut Option<T>,
+        waiter: &mut Option<WaiterId>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), SendError<T>>> {
+        let mut state = self.state.lock();
+        if state.receivers == 0 {
+            *waiter = None;
+            let value = value.take().expect("send value must exist");
+            drop(state);
+            return Poll::Ready(Err(SendError::new(value)));
+        }
+        if waiter.is_some() {
+            if !state.send_waiters.claim_grant(waiter) {
+                let retired = state.send_waiters.register_waiter(waiter, cx.waker());
+                drop(state);
+                drop(retired);
+                return Poll::Pending;
+            }
+        } else if state.has_capacity() {
+            state.available -= 1;
+        } else {
+            let retired = state.send_waiters.register_waiter(waiter, cx.waker());
+            drop(state);
+            drop(retired);
+            return Poll::Pending;
+        }
+        let value = value.take().expect("send value must exist");
+        let waker = state.push(value);
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    pub(crate) fn cancel_send(&self, id: WaiterId) {
+        let (retired, waker) = {
+            let mut state = self.state.lock();
+            if state.receivers == 0 {
+                return;
+            }
+            let retired = state.send_waiters.remove(id);
+            let waker = if matches!(retired, GrantWaiter::Granted) {
+                state.release()
+            } else {
+                None
+            };
+            (retired, waker)
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        drop(retired);
+    }
+
     pub fn reserve(&self) -> impl Future<Output = Result<(), SendError<()>>> {
         let mut reserve = Reserve {
             shared: self,
@@ -398,4 +456,3 @@ impl<T> Drop for Recv<'_, T> {
         drop(retired);
     }
 }
-

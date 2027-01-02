@@ -41,6 +41,7 @@ All significant changes to this project will be documented in this file.
 
 * Shrink the futures returned by `pool::bounded::Pool::get` and `pool::unbounded::Pool::get`, especially for large pooled objects.
 * Speed up `mpmc::unbounded` sends and receives by giving unbounded queues a dedicated backend without bounded capacity accounting.
+* Speed up blocked `mpmc::bounded` sends, including capacity-one task handoffs and blocked-producer handoffs.
 * Shrink the futures returned by `mpmc::BoundedSender::{reserve, send}`, `mpmc::UnboundedReceiver::recv`, and `spmc::{BoundedReceiver, UnboundedReceiver}::recv`.
 
 ### Bug fixes

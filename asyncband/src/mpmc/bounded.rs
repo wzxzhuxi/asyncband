@@ -17,6 +17,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::future::poll_fn;
 use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use std::task::Poll;
 
 use crate::internal::ring::RingSlots;
 use crate::internal::ring::Storage;
+use crate::internal::waitlist::WaiterId;
 use crate::internal::wakerset::WakerToken;
 use crate::mpmc::RecvError;
 use crate::mpmc::SendError;
@@ -113,14 +115,52 @@ impl<T> BoundedSender<T> {
     /// If capacity was already granted, it passes to the next waiting sender or becomes available
     /// again. Use [`reserve`](Self::reserve) to wait for capacity before constructing a value.
     pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
-        let value = match self.try_send(value) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(value)) => return Err(SendError::new(value)),
-            Err(TrySendError::Full(value)) => value,
-        };
-        match self.reserve().await {
-            Ok(permit) => permit.send(value),
-            Err(_) => Err(SendError::new(value)),
+        match &self.shared {
+            Shared::General(shared) => {
+                struct SendState<'a, T> {
+                    shared: &'a queue::Shared<T>,
+                    value: Option<T>,
+                    waiter: Option<WaiterId>,
+                }
+
+                impl<T> SendState<'_, T> {
+                    fn poll_send(
+                        &mut self,
+                        cx: &mut Context<'_>,
+                    ) -> Poll<Result<(), SendError<T>>> {
+                        self.shared.poll_send(&mut self.value, &mut self.waiter, cx)
+                    }
+                }
+
+                impl<T> Drop for SendState<'_, T> {
+                    fn drop(&mut self) {
+                        if let Some(id) = self.waiter.take() {
+                            self.shared.cancel_send(id);
+                        }
+                    }
+                }
+
+                let mut send = SendState {
+                    shared,
+                    value: Some(value),
+                    waiter: None,
+                };
+                poll_fn(|cx| send.poll_send(cx)).await
+            }
+            Shared::Ring(shared) => {
+                let value = match shared.try_send(value) {
+                    Ok(()) => return Ok(()),
+                    Err(TrySendError::Disconnected(value)) => return Err(SendError::new(value)),
+                    Err(TrySendError::Full(value)) => value,
+                };
+                match shared.reserve().await {
+                    Ok(()) => Permit {
+                        shared: &self.shared,
+                    }
+                    .send(value),
+                    Err(_) => Err(SendError::new(value)),
+                }
+            }
         }
     }
 
